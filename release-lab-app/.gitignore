@@ -1,0 +1,8 @@
+node_modules/
+data/db.json
+data/browsers/
+*.log
+shots/
+.DS_Store
+data/test-*.json
+data/*-browser.json

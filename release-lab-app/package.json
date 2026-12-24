@@ -1,0 +1,20 @@
+{
+  "name": "release-lab",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Release Lab — платформа подготовки стендов и приёмки релизов. Прототип.",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node test/run-all.js",
+    "test:api": "node test/api.test.js",
+    "test:e2e": "node test/e2e.test.js",
+    "reset": "node -e \"require('fs').rmSync('data/db.json',{force:true});console.log('база сброшена')\""
+  },
+  "dependencies": {
+    "playwright": "^1.66.1",
+    "ws": "^8.18.0"
+  },
+  "engines": { "node": ">=18" }
+}

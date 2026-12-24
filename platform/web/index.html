@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Release Lab</title>
+<link rel="stylesheet" href="styles.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23101418'/%3E%3Cpath d='M18 44V20h12a8 8 0 0 1 0 16h-4l8 8h-8l-8-8z' fill='%23ff8a1f'/%3E%3C/svg%3E">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><i>R</i><b>Release Lab</b></div>
+  <nav class="tabs" id="tabs">
+    <button data-screen="stands" class="on">Стенды</button>
+    <button data-screen="scenarios">Сценарии</button>
+    <button data-screen="history">История</button>
+  </nav>
+  <div class="ws-filter" id="wsFilter"></div>
+  <div class="top-right">
+    <span class="conn" id="conn" title="Живые обновления"><span class="dot"></span></span>
+    <button class="icon-btn" id="gearBtn" title="Настройки" aria-label="Настройки">
+      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1z"/></svg>
+    </button>
+  </div>
+</header>
+<main id="view" class="wrap"></main>
+<div id="gearMenu" class="menu hidden"></div>
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2 id="mTitle"></h2>
+    <p class="sub" id="mSub"></p>
+    <div id="mBody"></div>
+    <div class="modal-actions">
+      <button class="btn" id="mCancel">Отмена</button>
+      <button class="btn primary" id="mOk">Готово</button>
+    </div>
+  </div>
+</div>
+<div id="recorder" class="rec hidden"></div>
+<div id="toasts" class="toasts"></div>
+<div id="login" class="login hidden"></div>
+<script src="js/app.js"></script>
+</body>
+</html>
