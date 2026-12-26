@@ -452,11 +452,16 @@
         </div>
         <div class="card"><div class="card-head"><h2>Ссылка для коллег</h2></div><div class="card-body">
           <div class="mono">${esc(location.origin + location.pathname)}?workspace=${esc(w.id || '')}</div>
-          <div class="small muted" style="margin-top:8px">В прототипе ссылка открывает то же пространство: авторизация не реализована намеренно.</div>
+          <div class="small muted" style="margin-top:8px">Ссылка не предоставляет доступ сама по себе: необходим вход и членство в пространстве.</div>
         </div></div>`;
     },
     mount(root) {
       const w = RL.ws();
+      const actor = RL.state.user || {};
+      const canManageMembers = (w.members || []).some(m => m.name === actor.name && m.role === 'owner');
+      if (!canManageMembers) {
+        root.querySelectorAll('[data-role], [data-rm], #mName, #mAdd').forEach(el => { el.disabled = true; });
+      }
       root.querySelector('#wSave').addEventListener('click', async () => {
         const kind = root.querySelector('#wKind').value;
         await api.patch('workspaces/' + w.id, { name: root.querySelector('#wName').value, release: root.querySelector('#wRel').value, kind, shared: kind === 'acceptance' });

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, OnceCell};
 use tokio_stream::wrappers::BroadcastStream;
 
-use crate::AppState;
+use crate::{api, auth, auth::Session, AppState};
 
 pub enum Cmd {
     Open(String),
@@ -33,10 +33,6 @@ pub enum Cmd {
         steps: Vec<engine::Step>,
         values: HashMap<String, String>,
     },
-    Eval {
-        id: Value,
-        expr: String,
-    },
     Close,
 }
 
@@ -44,7 +40,7 @@ pub enum Cmd {
 pub struct RecorderHub {
     pub browser: Arc<OnceCell<engine::Browser>>,
     pub base_url: String,
-    sse: Arc<StdMutex<HashMap<String, mpsc::UnboundedSender<Cmd>>>>,
+    sse: Arc<StdMutex<HashMap<(String, String), mpsc::UnboundedSender<Cmd>>>>,
 }
 
 impl RecorderHub {
@@ -53,22 +49,40 @@ impl RecorderHub {
     }
 }
 
-/// Любой адрес страницы продукта переводим на внутренний (как internalUrl прототипа).
-fn internal_url(base: &str, u: &str) -> String {
-    if let Some(pos) = u.find("/product/") {
-        let id: String = u[pos + 9..]
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        if !id.is_empty() {
-            return format!("{base}/product/{id}");
+/// Демо-вкладка открывается только на ВМ, которую участник вправе менять.
+/// Произвольные HTTP(S) адреса допускаются только с явно заданными origin.
+async fn recorder_url(st: &AppState, sess: &Session, u: &str) -> Result<String, String> {
+    let uri = u.trim();
+    let (origin, path) = if let Some((scheme, rest)) = uri.split_once("://") {
+        if !matches!(scheme, "http" | "https") { return Err("недопустимая схема URL".into()); }
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if host.is_empty() || host.contains('@') { return Err("недопустимый адрес".into()); }
+        (Some(format!("{scheme}://{host}")), path)
+    } else { (None, uri.trim_start_matches('/')) };
+    let path_only = path.split(['?', '#']).next().unwrap_or("");
+    if let Some(id) = path_only.strip_prefix("product/") {
+        if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            let (stand, _) = api::find_vm(st, id).await.ok_or("ВМ не найдена")?;
+            if !auth::can_edit(api::role_in_ws(st, sess, stand["workspaceId"].as_str().unwrap_or("")).await.as_deref()) {
+                return Err("недостаточно прав на ВМ".into());
+            }
+            return Ok(st.run.product_url(id));
         }
     }
-    if u.starts_with("http://") || u.starts_with("https://") {
-        u.to_string()
-    } else {
-        format!("{base}/{}", u.trim_start_matches('/'))
+    if let Some(origin) = origin {
+        let allowed = std::env::var("RL_RECORDER_ORIGINS").unwrap_or_default();
+        if allowed.split(',').any(|a| a.trim() == origin) { return Ok(uri.into()); }
     }
+    Err("Адрес не разрешён. Для внешних стендов задайте RL_RECORDER_ORIGINS".into())
+}
+
+async fn can_record(st: &AppState, sess: &Session) -> bool {
+    if auth::session_user(&st.store, &sess.sid).await.is_none() { return false; }
+    st.store.list("workspaces", &[]).await.iter().any(|w| auth::can_edit(auth::role_in(w, &sess.name).as_deref()))
+}
+
+fn redact_url(u: String) -> String {
+    if let Some((base, _)) = u.split_once("?demo_token=") { base.into() } else { u }
 }
 
 fn parse_cmd(v: &Value) -> Option<Cmd> {
@@ -115,7 +129,6 @@ fn parse_cmd(v: &Value) -> Option<Cmd> {
                 })
                 .unwrap_or_default(),
         },
-        "eval" => Cmd::Eval { id: v["id"].clone(), expr: s("expr") },
         "close" => Cmd::Close,
         _ => return None,
     })
@@ -173,12 +186,13 @@ async fn get_browser<'a>(
 
 /// Актор сессии: команды из WS/RPC, события движка → подписчикам.
 async fn actor(
-    browser: Arc<OnceCell<engine::Browser>>,
-    base: String,
+    st: AppState,
+    sess: Session,
     lite: bool,
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
     events: broadcast::Sender<Value>,
 ) {
+    let browser = st.hub.browser.clone();
     let mut session: Option<engine::Session> = None;
     let mut ev_rx: Option<mpsc::UnboundedReceiver<engine::SessionEvent>> = None;
 
@@ -186,6 +200,7 @@ async fn actor(
         tokio::select! {
             cmd = cmds.recv() => {
                 let Some(cmd) = cmd else { break };
+                if !can_record(&st, &sess).await { break; }
                 match cmd {
                     Cmd::Close => {
                         if let Some(s) = session.take() { s.close().await; }
@@ -194,7 +209,10 @@ async fn actor(
                     Cmd::Open(url) => {
                         if let Some(s) = session.take() { s.close().await; }
                         ev_rx = None;
-                        let url = internal_url(&base, &url);
+                        let url = match recorder_url(&st, &sess, &url).await {
+                            Ok(url) => url,
+                            Err(message) => { let _ = events.send(json!({ "t": "error", "message": message })); continue; }
+                        };
                         let Some(b) = get_browser(&browser, &events).await else { continue };
                         match engine::Session::open(b, &url, engine::SessionOptions { lite }).await {
                             Ok((s, rx)) => { session = Some(s); ev_rx = Some(rx); }
@@ -203,7 +221,10 @@ async fn actor(
                     }
                     Cmd::Nav(url) => {
                         if let Some(s) = &session {
-                            let url = internal_url(&base, &url);
+                            let url = match recorder_url(&st, &sess, &url).await {
+                            Ok(url) => url,
+                            Err(message) => { let _ = events.send(json!({ "t": "error", "message": message })); continue; }
+                        };
                             if let Err(e) = s.navigate(&url).await {
                                 let _ = events.send(json!({ "t": "error", "message": e.to_string() }));
                             }
@@ -214,16 +235,11 @@ async fn actor(
                     Cmd::Key(k) => { if let Some(s) = &session { let _ = s.key(k).await; } }
                     Cmd::Insert(t) => { if let Some(s) = &session { let _ = s.insert(&t).await; } }
                     Cmd::Stop => { if let Some(s) = &session { let _ = s.stop().await; } }
-                    Cmd::Eval { id, expr } => {
-                        if let Some(s) = &session {
-                            match s.eval(&expr).await {
-                                Ok(v) => { let _ = events.send(json!({ "t": "eval-result", "id": id, "value": v })); }
-                                Err(e) => { let _ = events.send(json!({ "t": "error", "message": e.to_string() })); }
-                            }
-                        }
-                    }
                     Cmd::Preview { url, steps, values } => {
-                        let url = internal_url(&base, &url);
+                        let url = match recorder_url(&st, &sess, &url).await {
+                            Ok(url) => url,
+                            Err(message) => { let _ = events.send(json!({ "t": "error", "message": message })); continue; }
+                        };
                         let Some(b) = get_browser(&browser, &events).await else { continue };
                         match engine::execute_steps(b, &url, &steps, &values).await {
                             Ok(out) => {
@@ -241,18 +257,18 @@ async fn actor(
                 }
             }
             ev = recv_ev(&mut ev_rx) => {
-                let Some(ev) = ev else { continue };
+                let Some(ev) = ev else { ev_rx = None; continue };
                 let j = match ev {
-                    engine::SessionEvent::Ready { url } => json!({ "t": "ready", "url": url }),
+                    engine::SessionEvent::Ready { url } => json!({ "t": "ready", "url": redact_url(url) }),
                     engine::SessionEvent::Frame { data, w, h } => json!({
                         "t": "frame",
                         "data": base64::engine::general_purpose::STANDARD.encode(data),
                         "w": w, "h": h
                     }),
-                    engine::SessionEvent::Url { url } => json!({ "t": "url", "url": url }),
+                    engine::SessionEvent::Url { url } => json!({ "t": "url", "url": redact_url(url) }),
                     engine::SessionEvent::Action { action, index } => json!({ "t": "action", "action": action, "index": index }),
                     engine::SessionEvent::ActionUpdate { action, index } => json!({ "t": "action-update", "action": action, "index": index }),
-                    engine::SessionEvent::Actions { actions, start_url } => json!({ "t": "actions", "actions": actions, "startUrl": start_url }),
+                    engine::SessionEvent::Actions { actions, start_url } => json!({ "t": "actions", "actions": actions, "startUrl": redact_url(start_url) }),
                     engine::SessionEvent::RecState { on } => json!({ "t": "rec-state", "on": on }),
                     engine::SessionEvent::Error { message } => json!({ "t": "error", "message": message }),
                 };
@@ -265,17 +281,18 @@ async fn actor(
     }
 }
 
-pub async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| ws_conn(socket, st))
+pub async fn ws_handler(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(sess): Extension<Session>) -> Response {
+    if !can_record(&st, &sess).await { return StatusCode::FORBIDDEN.into_response(); }
+    ws.on_upgrade(move |socket| ws_conn(socket, st, sess))
 }
 
-async fn ws_conn(socket: WebSocket, st: AppState) {
+async fn ws_conn(socket: WebSocket, st: AppState, sess: Session) {
     let (mut sink, mut stream) = socket.split();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, mut ev_rx) = broadcast::channel::<Value>(256);
     tokio::spawn(actor(
-        st.hub.browser.clone(),
-        st.hub.base_url.clone(),
+        st,
+        sess,
         false,
         cmd_rx,
         ev_tx.clone(),
@@ -307,32 +324,32 @@ async fn ws_conn(socket: WebSocket, st: AppState) {
 
 struct SseGuard {
     hub: RecorderHub,
-    sid: String,
+    sid: (String, String),
     cmd_tx: mpsc::UnboundedSender<Cmd>,
 }
 
 impl Drop for SseGuard {
     fn drop(&mut self) {
-        self.hub.sse.lock().unwrap().remove(&self.sid);
+        let mut sessions = self.hub.sse.lock().unwrap();
+        // Старый reconnect не должен удалить новую сессию с тем же sid.
+        if sessions.get(&self.sid).is_some_and(|tx| tx.same_channel(&self.cmd_tx)) {
+            sessions.remove(&self.sid);
+        }
         let _ = self.cmd_tx.send(Cmd::Close);
     }
 }
 
 fn clean_sid(q: &HashMap<String, String>) -> String {
-    q.get("sid")
-        .map(|s| {
-            s.chars()
-                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-                .take(32)
-                .collect()
-        })
-        .unwrap_or_default()
+    q.get("sid").filter(|s| s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .cloned().unwrap_or_default()
 }
 
 pub async fn sse_handler(
     Query(q): Query<HashMap<String, String>>,
     State(st): State<AppState>,
+    Extension(sess): Extension<Session>,
 ) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, Response> {
+    if !can_record(&st, &sess).await { return Err(StatusCode::FORBIDDEN.into_response()); }
     let sid = clean_sid(&q);
     if sid.is_empty() {
         return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": "sid required" }))).into_response());
@@ -340,13 +357,14 @@ pub async fn sse_handler(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = broadcast::channel::<Value>(256);
     tokio::spawn(actor(
-        st.hub.browser.clone(),
-        st.hub.base_url.clone(),
+        st.clone(),
+        sess.clone(),
         true,
         cmd_rx,
         ev_tx.clone(),
     ));
-    st.hub.sse.lock().unwrap().insert(sid.clone(), cmd_tx.clone());
+    let sid = (sess.sid, sid);
+    if let Some(old) = st.hub.sse.lock().unwrap().insert(sid.clone(), cmd_tx.clone()) { let _ = old.send(Cmd::Close); }
     let _ = ev_tx.send(json!({ "t": "hello", "mode": "chromium", "transport": "sse" }));
 
     let guard = SseGuard { hub: st.hub.clone(), sid, cmd_tx };
@@ -370,10 +388,12 @@ pub async fn sse_handler(
 pub async fn rpc_handler(
     Query(q): Query<HashMap<String, String>>,
     State(st): State<AppState>,
+    Extension(sess): Extension<Session>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, Response> {
     let sid = clean_sid(&q);
-    let tx = st.hub.sse.lock().unwrap().get(&sid).cloned();
+    if !can_record(&st, &sess).await { return Err(StatusCode::FORBIDDEN.into_response()); }
+    let tx = st.hub.sse.lock().unwrap().get(&(sess.sid, sid)).cloned();
     let Some(tx) = tx else {
         return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "нет сессии" }))).into_response());
     };

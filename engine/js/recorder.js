@@ -45,7 +45,7 @@
     const lab = labelOf(el);
     if (lab && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return { strategy: 'label', value: lab };
     if (el.id && !/^[0-9]|:r[0-9]|ember|react/i.test(el.id)) return { strategy: 'css', value: '#' + CSS.escape(el.id) };
-    if (el.name) return { strategy: 'css', value: el.tagName.toLowerCase() + '[name="' + el.name + '"]' };
+    if (el.name) return { strategy: 'css', value: el.tagName.toLowerCase() + '[name="' + CSS.escape(el.name) + '"]' };
     const role = el.getAttribute('role') || (el.tagName === 'BUTTON' ? 'button' : el.tagName === 'A' ? 'link' : '');
     if (role && txt(el)) return { strategy: 'role', value: { role, name: txt(el) } };
     if (el.placeholder) return { strategy: 'placeholder', value: el.placeholder };
@@ -93,6 +93,6 @@
 
   // Значения полей на момент старта записи — чтобы propose-параметры знали контекст
   window.__rlSnapshot = () => Array.from(document.querySelectorAll('input,select,textarea')).map(el => ({
-    name: el.name || el.id || '', label: labelOf(el), type: el.type || el.tagName.toLowerCase(), value: el.value
+    name: el.name || el.id || '', label: labelOf(el), type: el.type || el.tagName.toLowerCase(), value: /^password$/i.test(el.type) ? '' : el.value
   }));
 })();

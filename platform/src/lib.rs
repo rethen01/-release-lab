@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{header, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -27,10 +27,11 @@ use include_dir::{include_dir, Dir};
 use serde_json::json;
 use tokio::sync::OnceCell;
 use tokio_stream::wrappers::BroadcastStream;
-use tower_http::cors::CorsLayer;
+use crate::{auth::Session, store::BusEvent};
 
-/// Новый упрощённый UI вшивается в бинарник; классический сохранён для отката.
+/// Три интерфейса вшиты в бинарник; старые варианты сохранены для отката.
 pub static WEB: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/web");
+pub static WEB_WORKSPACE: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/web-workspace");
 pub static WEB_CLASSIC: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/web-classic");
 
 #[derive(Clone)]
@@ -54,9 +55,12 @@ pub fn build_router(st: AppState) -> Router {
         .route("/api/workspaces/:id", patch(api::workspaces_patch))
         .route("/api/stands", get(api::stands_list).post(api::stands_create))
         .route("/api/stands/:id", get(api::stands_get).delete(api::stands_delete))
+        .route("/api/stands/:id/vms", post(api::vm_create))
         .route("/api/stands/:id/vms/:vmId/power", post(api::vm_power))
         .route("/api/scenarios", get(api::scenarios_list).post(api::scenarios_create))
         .route("/api/scenarios/:id", get(api::scenarios_get).patch(api::scenarios_patch).delete(api::scenarios_delete))
+        .route("/api/pipelines", get(api::pipelines_list).post(api::pipelines_create))
+        .route("/api/pipelines/:id", patch(api::pipelines_patch).delete(api::pipelines_delete))
         .route("/api/runs", get(api::runs_list).post(api::runs_create))
         .route("/api/runs/:id", get(api::runs_get))
         .route("/api/runs/:id/cancel", post(api::runs_cancel))
@@ -74,7 +78,6 @@ pub fn build_router(st: AppState) -> Router {
         .route("/recorder/source", get(recorder::source_handler))
         .fallback(get(static_handler))
         .layer(middleware::from_fn_with_state(st.clone(), api::auth_mw))
-        .layer(CorsLayer::permissive())
         .with_state(st)
 }
 
@@ -97,14 +100,10 @@ async fn static_handler(uri: axum::http::Uri, headers: axum::http::HeaderMap) ->
     if p.contains("..") {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
-    // По умолчанию классический UI (новый отвергнут пользователем, ждём его бриф).
-    // Новый включается cookie rl_ui=new — кнопка «← Новый интерфейс» в классическом.
-    let new_ui = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .map(|c| c.split(';').any(|part| part.trim() == "rl_ui=new"))
-        .unwrap_or(false);
-    let dir = if new_ui { &WEB } else { &WEB_CLASSIC };
+    // A+B по умолчанию; cookie rl_ui сохраняет выбор старого интерфейса.
+    let mode = headers.get(header::COOKIE).and_then(|v| v.to_str().ok())
+        .and_then(|c| c.split(';').find_map(|part| part.trim().strip_prefix("rl_ui=")));
+    let dir = match mode { Some("classic") => &WEB_CLASSIC, Some("new") => &WEB, _ => &WEB_WORKSPACE };
     match dir.get_file(p) {
         Some(f) => (
             StatusCode::OK,
@@ -121,7 +120,29 @@ async fn static_handler(uri: axum::http::Uri, headers: axum::http::HeaderMap) ->
 
 // ── живые обновления платформы ───────────────────────────────────────────────
 
-async fn events_ws(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response {
+async fn event_payload(st: &AppState, session: &Session, event: BusEvent) -> Option<serde_json::Value> {
+    // Проверяем живую сессию и актуальное членство, а не права на момент подключения.
+    let sess = auth::session_user(&st.store, &session.sid).await?;
+    let visible = api::visible_ws(st, &sess).await;
+    match &event {
+        BusEvent::Log(row) if api::log_visible(st, row, &visible).await => Some(event.to_json()),
+        BusEvent::Change { collection, doc: Some(doc), .. } => {
+            if collection == "workspaces" {
+                // Обновление членства должно сбросить данные и у удалённого участника.
+                // При этом чужие идентификаторы/документы не передаются.
+                return Some(json!({ "t": "change", "collection": "workspaces", "kind": "refresh" }));
+            }
+            if !matches!(collection.as_str(), "stands" | "scenarios" | "runs" | "integrations" | "pipelines") { return None; }
+            if !doc["workspaceId"].as_str().is_some_and(|id| visible.iter().any(|v| v == id)) { return None; }
+            let mut payload = event.to_json();
+            if collection == "runs" { payload["doc"] = api::public_run(st, doc.clone()).await; }
+            Some(payload)
+        }
+        _ => None,
+    }
+}
+
+async fn events_ws(ws: WebSocketUpgrade, State(st): State<AppState>, Extension(sess): Extension<Session>) -> Response {
     ws.on_upgrade(move |socket: WebSocket| async move {
         let (mut sink, mut stream) = socket.split();
         let mut bus = st.store.bus.subscribe();
@@ -135,7 +156,9 @@ async fn events_ws(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response
                 },
                 ev = bus.recv() => match ev {
                     Ok(e) => {
-                        if sink.send(Message::Text(e.to_json().to_string())).await.is_err() { break; }
+                        if let Some(payload) = event_payload(&st, &sess, e).await {
+                            if sink.send(Message::Text(payload.to_string())).await.is_err() { break; }
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
@@ -147,14 +170,20 @@ async fn events_ws(ws: WebSocketUpgrade, State(st): State<AppState>) -> Response
 
 async fn events_sse(
     State(st): State<AppState>,
+    Extension(sess): Extension<Session>,
 ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let hello = futures_util::stream::once(async {
         Ok(Event::default().json_data(json!({ "t": "hello", "transport": "sse" })).unwrap())
     });
-    let bus = BroadcastStream::new(st.store.bus.subscribe()).filter_map(|r| async move {
-        match r {
-            Ok(e) => Some(Ok(Event::default().json_data(e.to_json()).unwrap())),
-            Err(_) => None,
+    let receiver = st.store.bus.subscribe();
+    let bus = BroadcastStream::new(receiver).filter_map(move |r| {
+        let st = st.clone();
+        let sess = sess.clone();
+        async move {
+            match r {
+                Ok(e) => event_payload(&st, &sess, e).await.map(|p| Ok(Event::default().json_data(p).unwrap())),
+                Err(_) => None,
+            }
         }
     });
     Sse::new(hello.chain(bus)).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping"))

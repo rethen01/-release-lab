@@ -21,7 +21,7 @@ pub struct RunEngine {
     pub store: Store,
     pub base_url: String,
     browser: Arc<OnceCell<engine::Browser>>,
-    active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    active: Arc<Mutex<HashMap<String, (String, Arc<AtomicBool>)>>>,
 }
 
 impl RunEngine {
@@ -39,7 +39,7 @@ impl RunEngine {
     }
 
     pub fn product_url(&self, vm_id: &str) -> String {
-        format!("{}/product/{}", self.base_url, vm_id)
+        format!("{}/product/{}?demo_token={}", self.base_url, vm_id, self.store.issue_demo_token(vm_id))
     }
 
     async fn browser(&self) -> Result<&engine::Browser, String> {
@@ -56,6 +56,9 @@ impl RunEngine {
     pub async fn start(&self, b: Value) -> Result<Value, String> {
         let stand_id = b["standId"].as_str().ok_or("нужен standId")?;
         let scenario_id = b["scenarioId"].as_str().ok_or("нужен scenarioId")?;
+        // Блокировка регистрации прогона исключает два параллельных запуска на стенде.
+        let mut active = self.active.lock().await;
+        if active.values().any(|(id, _)| id == stand_id) { return Err("на стенде уже выполняется сценарий".into()); }
         let stand = self
             .store
             .get("stands", stand_id)
@@ -66,8 +69,9 @@ impl RunEngine {
             .get("scenarios", scenario_id)
             .await
             .ok_or("сценарий не найден")?;
+        crate::api::validate_scenario(&scenario)?;
 
-        let vms = stand["vms"].as_array().cloned().unwrap_or_default();
+        let vms: Vec<Value> = stand["vms"].as_array().into_iter().flatten().filter(|v| crate::api::scenario_matches(&scenario, &stand, v)).cloned().collect();
         let vm = if let Some(vm_id) = b["vmId"].as_str() {
             vms.iter().find(|v| v["id"].as_str() == Some(vm_id)).cloned()
         } else {
@@ -77,9 +81,13 @@ impl RunEngine {
                 .or_else(|| vms.first())
                 .cloned()
         }
-        .ok_or("на стенде нет ВМ")?;
+        .ok_or("нет ВМ, совместимой с продуктом и ролью сценария")?;
 
         let values = b.get("values").cloned().unwrap_or(json!({}));
+        if !values.as_object().is_some_and(|o| o.values().all(Value::is_string)) {
+            return Err("values должен быть объектом строковых параметров".into());
+        }
+        let stored_values = crate::api::public_values(&scenario, &values);
         let trigger = b["trigger"].as_str().unwrap_or("ivk").to_string();
         let stages: Vec<Value> = scenario["stages"]
             .as_array()
@@ -101,12 +109,12 @@ impl RunEngine {
             .insert(
                 "runs",
                 json!({
-                    "workspaceId": b["workspaceId"].as_str().unwrap_or(stand["workspaceId"].as_str().unwrap_or("")),
+                    "workspaceId": stand["workspaceId"],
                     "standId": stand_id, "scenarioId": scenario_id,
                     "scenarioName": scenario["name"], "standName": stand["name"],
                     "vmId": vm["id"], "vmName": vm["name"],
                     "status": "running", "startedAt": now_iso(), "finishedAt": Value::Null,
-                    "trigger": trigger, "values": values, "stages": stages
+                    "trigger": trigger, "values": stored_values, "stages": stages
                 }),
             )
             .await;
@@ -121,10 +129,8 @@ impl RunEngine {
             .await;
 
         let ctl = Arc::new(AtomicBool::new(false));
-        self.active
-            .lock()
-            .await
-            .insert(run["id"].as_str().unwrap().to_string(), ctl.clone());
+        active.insert(run["id"].as_str().unwrap().to_string(), (stand_id.into(), ctl.clone()));
+        drop(active);
 
         let eng = self.clone();
         let run_id = run["id"].as_str().unwrap().to_string();
@@ -145,6 +151,21 @@ impl RunEngine {
                         json!({ "status": "error", "finishedAt": now_iso(), "error": e }),
                     )
                     .await;
+                eng.store.update("stands", stand2["id"].as_str().unwrap_or(""), json!({ "status": "error" })).await;
+                eng.store.update_with("runs", &run_id, |r| {
+                    if let Some(stages) = r["stages"].as_array_mut() {
+                        for stage in stages {
+                            if stage["status"] == "running" { stage["status"] = json!("error"); stage["finishedAt"] = json!(now_iso()); }
+                            else if stage["status"] == "pending" { stage["status"] = json!("skipped"); }
+                            if let Some(steps) = stage["steps"].as_array_mut() {
+                                for step in steps {
+                                    if step["status"] == "pending" { step["status"] = json!("skipped"); }
+                                    else if step["status"] == "running" { step["status"] = json!("error"); }
+                                }
+                            }
+                        }
+                    }
+                }).await;
                 eng.store
                     .log(json!({ "level": "error", "source": "run", "standId": stand2["id"], "runId": run_id,
                         "text": format!("Выполнение прервано: {e}") }))
@@ -158,7 +179,7 @@ impl RunEngine {
 
     pub async fn cancel(&self, run_id: &str) -> bool {
         match self.active.lock().await.get(run_id) {
-            Some(ctl) => {
+            Some((_, ctl)) => {
                 ctl.store(true, Ordering::SeqCst);
                 self.store
                     .log(json!({ "level": "warn", "source": "run", "runId": run_id, "text": "Получена команда отмены" }))
@@ -244,10 +265,8 @@ impl RunEngine {
 
             if is_web {
                 let url = self.product_url(vm["id"].as_str().unwrap_or(""));
-                let typed: Vec<engine::Step> = steps
-                    .iter()
-                    .filter_map(|s| serde_json::from_value(s.clone()).ok())
-                    .collect();
+                let typed: Vec<engine::Step> = serde_json::from_value(stage["steps"].clone())
+                    .map_err(|e| format!("некорректные веб-шаги: {e}"))?;
                 let vals: HashMap<String, String> = values
                     .as_object()
                     .map(|o| {
@@ -291,7 +310,7 @@ impl RunEngine {
                 });
 
                 let browser = self.browser().await?;
-                let res = engine::execute_steps_with(browser, &url, &typed, &vals, Some(cb))
+                let res = engine::execute_steps_cancellable(browser, &url, &typed, &vals, Some(cb), Some(ctl))
                     .await
                     .map_err(|e| e.to_string())?;
                 // Полная синхронизация результатов (включая skipped) после прогона.
@@ -306,7 +325,7 @@ impl RunEngine {
                     self.patch_step(run_id, si, i, j).await;
                 }
                 stage_ok = res.ok;
-                if stage_ok {
+                if stage_ok && res.saved.is_some() && !ctl.load(Ordering::SeqCst) {
                     let vm_id = vm["id"].as_str().unwrap_or("").to_string();
                     // Конфигурация, сохранённая страницей продукта, переносится в ВМ.
                     let saved = res.saved.clone();
@@ -347,12 +366,12 @@ impl RunEngine {
                         run_id,
                         si,
                         i,
-                        json!({ "title": step["title"], "status": if r.ok { "ok" } else { "error" }, "ms": r.ms, "output": r.output }),
+                        json!({ "title": step["title"], "status": if r.ok { "ok" } else { "error" }, "ms": r.ms, "output": r.output, "simulated": r.simulated }),
                     )
                     .await;
                     self.store
-                        .log(json!({ "level": "info", "source": "stand", "standId": stand["id"], "runId": run_id,
-                            "text": format!("{} — ок ({} мс)", step["title"].as_str().unwrap_or(""), r.ms) }))
+                        .log(json!({ "level": if r.ok { "info" } else { "error" }, "source": "stand", "standId": stand["id"], "runId": run_id,
+                            "text": format!("{} — {} ({} мс, симуляция)", step["title"].as_str().unwrap_or(""), if r.ok { "ок" } else { "ошибка" }, r.ms) }))
                         .await;
                     if !r.ok {
                         ok = false;
@@ -362,12 +381,19 @@ impl RunEngine {
                 stage_ok = ok;
             }
 
+            let cancelled = ctl.load(Ordering::SeqCst);
+            self.store.update_with("runs", run_id, |run| {
+                if let Some(steps) = run["stages"].get_mut(si).and_then(|stage| stage["steps"].as_array_mut()) {
+                    for step in steps { if step["status"] == "pending" { step["status"] = json!("skipped"); } }
+                }
+            }).await;
             self.patch_stage(
                 run_id,
                 si,
-                json!({ "status": if stage_ok { "ok" } else { "error" }, "finishedAt": now_iso() }),
+                json!({ "status": if cancelled { "cancelled" } else if stage_ok { "ok" } else { "error" }, "finishedAt": now_iso() }),
             )
             .await;
+            if cancelled { self.mark_rest(run_id, si + 1, "skipped").await; break; }
             if !stage_ok {
                 failed = true;
                 self.mark_rest(run_id, si + 1, "skipped").await;
@@ -398,7 +424,7 @@ impl RunEngine {
             .update(
                 "stands",
                 stand["id"].as_str().unwrap_or(""),
-                json!({ "status": if failed { "error" } else { "ready" } }),
+                json!({ "status": if cancelled { "stopped" } else if failed { "error" } else { "ready" } }),
             )
             .await;
         self.store

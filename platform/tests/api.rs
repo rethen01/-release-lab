@@ -129,6 +129,8 @@ async fn api_parity() {
     assert_eq!(run["status"], "running", "выполнение запущено");
     let final_run = app.wait_run(run["id"].as_str().unwrap(), 60).await;
     assert_eq!(final_run["status"], "ok", "выполнение завершилось успешно: {}", final_run["status"]);
+    assert!(final_run["values"].get("admin_password").is_none());
+    assert!(run["values"].get("admin_password").is_none());
     assert!(final_run["stages"][0]["steps"].as_array().unwrap().iter().all(|s| s["status"] == "ok"), "все веб-шаги выполнены");
     let after = app.get(&format!("/api/vm/{vm_id}/config")).await;
     assert_eq!(after["hostname"], "test-collector", "конфигурация ВМ изменена");
@@ -176,12 +178,16 @@ async fn api_parity() {
     let acc2 = wss.as_array().unwrap().iter().find(|w| w["id"] == acc["id"]).unwrap();
     assert!(acc2["members"].as_array().unwrap().iter().any(|m| m["name"] == "test.user" && m["role"] == "viewer"), "участник добавлен с правами просмотра");
 
-    // Страница продукта и исходник рекордера доступны без сессии.
+    // Доступ к демо-ВМ и исходнику рекордера требует авторизацию.
     let anon = Client::new();
     let prod = anon.get(format!("{}/product/{}", app.base, vm_id)).send().await.unwrap();
+    assert_eq!(prod.status(), StatusCode::FORBIDDEN);
+    let prod = app.client.get(format!("{}/product/{}", app.base, vm_id)).send().await.unwrap();
     assert_eq!(prod.status(), StatusCode::OK);
     assert!(prod.text().await.unwrap().contains("data-testid=\"hostname\""));
     let src = anon.get(format!("{}/recorder/source", app.base)).send().await.unwrap();
+    assert_eq!(src.status(), StatusCode::UNAUTHORIZED);
+    let src = app.client.get(format!("{}/recorder/source", app.base)).send().await.unwrap();
     assert_eq!(src.status(), StatusCode::OK);
     assert!(src.text().await.unwrap().contains("__rlRecord"));
 }
@@ -232,8 +238,79 @@ async fn auth_and_roles() {
     let login = petrov.post(format!("{}/api/auth/login", app.base)).json(&json!({ "name": "a.petrov", "password": "petrov-lab-24" })).send().await.unwrap();
     let me: Value = login.json().await.unwrap();
     let pcsrf = me["csrf"].as_str().unwrap().to_string();
-    let ch = petrov.post(format!("{}/api/auth/password", app.base)).header("x-csrf-token", &pcsruf).json(&json!({ "current": "petrov-lab-24", "next": "new-pass-123" })).send().await.unwrap();
+    let ch = petrov.post(format!("{}/api/auth/password", app.base)).header("x-csrf-token", &pcsrf).json(&json!({ "current": "petrov-lab-24", "next": "new-pass-123" })).send().await.unwrap();
     assert!(ch.status().is_success(), "смена пароля работает");
     let relogin = petrov.post(format!("{}/api/auth/login", app.base)).json(&json!({ "name": "a.petrov", "password": "new-pass-123" })).send().await.unwrap();
     assert!(relogin.status().is_success(), "вход с новым паролем");
+}
+
+#[tokio::test]
+async fn regression_workspace_access_and_input_validation() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let app = start_app().await;
+    let boot = app.get("/api/bootstrap").await;
+    let lab = boot["workspaces"].as_array().unwrap().iter().find(|w| w["kind"] == "lab").unwrap();
+    let acc = boot["workspaces"].as_array().unwrap().iter().find(|w| w["kind"] == "acceptance").unwrap();
+    let lab_stand = boot["stands"].as_array().unwrap().iter().find(|s| s["workspaceId"] == lab["id"]).unwrap();
+    let acc_stand = boot["stands"].as_array().unwrap().iter().find(|s| s["workspaceId"] == acc["id"]).unwrap();
+    let lab_scenario = boot["scenarios"].as_array().unwrap().iter().find(|s| s["workspaceId"] == lab["id"]).unwrap();
+    let acc_scenario = boot["scenarios"].as_array().unwrap().iter().find(|s| s["workspaceId"] == acc["id"]).unwrap();
+    let vm_id = lab_stand["vms"][0]["id"].as_str().unwrap();
+    let editor = Client::builder().cookie_store(true).build().unwrap();
+    let login: Value = editor.post(format!("{}/api/auth/login", app.base)).json(&json!({"name":"a.petrov","password":"petrov-lab-24"})).send().await.unwrap().json().await.unwrap();
+    let csrf = login["csrf"].as_str().unwrap();
+    let r = editor.patch(format!("{}/api/workspaces/{}", app.base, acc["id"].as_str().unwrap()))
+        .header("x-csrf-token", csrf).json(&json!({"members":[{"name":"a.petrov","role":"owner"}]})).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = editor.post(format!("{}/api/runs", app.base)).header("x-csrf-token", csrf)
+        .json(&json!({"standId":acc_stand["id"],"scenarioId":lab_scenario["id"]})).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = editor.post(format!("{}/api/runs", app.base)).header("x-csrf-token", csrf)
+        .json(&json!({"standId":acc_stand["id"],"scenarioId":acc_scenario["id"],"workspaceId":lab["id"]})).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = editor.get(format!("{}/api/vm/{vm_id}/config", app.base)).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = Client::new().post(format!("{}/api/vm/{vm_id}/config", app.base)).json(&json!({"hostname":"unauthorized"})).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = app.client.post(format!("{}/api/vm/{vm_id}/config", app.base)).json(&json!({"hostname":"no-csrf"})).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = app.patch(&format!("/api/scenarios/{}", lab_scenario["id"].as_str().unwrap()), json!({"workspaceId":acc["id"]})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = app.patch(&format!("/api/scenarios/{}", lab_scenario["id"].as_str().unwrap()), json!({"stages":null})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = app.post("/api/scenarios", json!({"workspaceId":lab["id"],"name":"broken","stages":[{"id":"st","name":"broken","type":"config","steps":[{"title":"bad","type":"fill"}]}]})).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let name = "</script><img src=x onerror=alert(1)>";
+    let r = app.post_ok(&format!("/api/vm/{vm_id}/config"), json!({"hostname":name})).await;
+    assert_eq!(r["hostname"], name);
+    let html = app.client.get(format!("{}/product/{vm_id}", app.base)).send().await.unwrap().text().await.unwrap();
+    assert!(!html.contains(name));
+    assert!(html.contains("\\u003c/script\\u003e"));
+}
+
+/// A+B: custom product/environment and role-aware scenario targeting.
+#[tokio::test]
+async fn workspace_ab_role_and_pipeline_contract() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let app = start_app().await;
+    let ws = app.post_ok("/api/workspaces", json!({"name":"Prod-like","product":"Atlas","kind":"acceptance"})).await;
+    let stand = app.post_ok("/api/stands", json!({"workspaceId":ws["id"],"name":"Atlas cluster","product":"Atlas","version":"1.0","vms":[{"name":"master-01","role":"master"},{"name":"worker-01","role":"worker"},{"name":"storage-01","role":"storage"}]})).await;
+    assert_eq!(stand["product"], "Atlas");
+    assert_eq!(stand["vms"].as_array().unwrap().len(), 3);
+    assert_eq!(stand["links"].as_array().unwrap().len(), 1);
+    let node = app.post_ok(&format!("/api/stands/{}/vms", stand["id"].as_str().unwrap()), json!({"name":"worker-02","role":"worker"})).await;
+    assert_eq!(node["role"], "worker");
+    let sc = app.post_ok("/api/scenarios", json!({"workspaceId":ws["id"],"product":"Atlas","name":"master setup","allowedRoles":["master"],"params":[],"stages":[{"id":"st1","type":"os","name":"OS","steps":[{"type":"hv","title":"Подтвердить установку в консоли"}]}]})).await;
+    let worker_id = stand["vms"][1]["id"].as_str().unwrap();
+    let rejected = app.post("/api/runs", json!({"standId":stand["id"],"scenarioId":sc["id"],"vmId":worker_id,"values":{}})).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    let master_id = stand["vms"][0]["id"].as_str().unwrap();
+    let run = app.post_ok("/api/runs", json!({"standId":stand["id"],"scenarioId":sc["id"],"vmId":master_id,"values":{}})).await;
+    assert_eq!(app.wait_run(run["id"].as_str().unwrap(), 25).await["status"], "ok");
+    let pipeline = app.post_ok("/api/pipelines", json!({"workspaceId":ws["id"],"name":"Atlas release", "steps":[{"scenarioId":sc["id"],"role":"master"}]})).await;
+    assert_eq!(pipeline["steps"][0]["role"], "master");
+    let pl = app.get("/api/pipelines").await;
+    assert!(pl.as_array().unwrap().iter().any(|p| p["id"] == pipeline["id"]));
+    let bad = app.patch(&format!("/api/scenarios/{}",sc["id"].as_str().unwrap()),json!({"allowedRoles":[]})).await;
+    assert_eq!(bad.status(),StatusCode::BAD_REQUEST);
 }

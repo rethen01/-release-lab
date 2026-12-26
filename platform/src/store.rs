@@ -2,9 +2,10 @@
 //! Наружу — list/get/insert/update/remove/log и подписка на изменения;
 //! вызывающий код не знает, что внутри SQLite.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -12,8 +13,9 @@ use tokio::sync::broadcast;
 
 use crate::util::{now_iso, uid};
 
-pub const COLLECTIONS: [&str; 8] = [
+pub const COLLECTIONS: [&str; 9] = [
     "workspaces",
+    "pipelines",
     "stands",
     "scenarios",
     "runs",
@@ -57,6 +59,7 @@ impl BusEvent {
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     pub bus: broadcast::Sender<BusEvent>,
+    demo_tokens: Arc<Mutex<HashMap<String, (String, Instant)>>>,
 }
 
 impl Store {
@@ -79,7 +82,7 @@ impl Store {
         )
         .expect("схема SQLite");
         let (bus, _) = broadcast::channel(512);
-        Self { conn: Arc::new(Mutex::new(conn)), bus }
+        Self { conn: Arc::new(Mutex::new(conn)), bus, demo_tokens: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
@@ -165,70 +168,93 @@ impl Store {
         doc
     }
 
-    /// Слияние патча (объект) в документ; id неизменен, updatedAt обновляется.
+    /// Слияние патча под тем же SQLite lock, что и запись: параллельные обновления
+    /// вложенных полей больше не перезаписывают друг друга.
     pub async fn update(&self, collection: &str, id: &str, patch: Value) -> Option<Value> {
-        let mut next = self.get(collection, id).await?;
-        if let Some(obj) = patch.as_object() {
+        let obj = patch.as_object()?;
+        self.update_with(collection, id, |next| {
             for (k, v) in obj {
                 next[k] = v.clone();
             }
-        }
-        next["id"] = json!(id);
-        next["updatedAt"] = json!(now_iso());
-        self.put(collection, id, &next);
-        self.emit(BusEvent::Change {
-            kind: "update".into(),
-            collection: collection.into(),
-            id: Some(id.into()),
-            doc: Some(next.clone()),
-        });
-        Some(next)
+        }).await
     }
 
-    /// Патч-функция над документом (для вложенных правок: этапы, шаги, ВМ).
     pub async fn update_with(
         &self,
         collection: &str,
         id: &str,
         f: impl FnOnce(&mut Value),
     ) -> Option<Value> {
-        let mut next = self.get(collection, id).await?;
-        f(&mut next);
-        next["id"] = json!(id);
-        next["updatedAt"] = json!(now_iso());
-        self.put(collection, id, &next);
+        let next = self.with(|c| {
+            let raw: String = c.query_row(
+                "SELECT doc FROM docs WHERE collection=?1 AND id=?2",
+                rusqlite::params![collection, id], |r| r.get(0)
+            ).ok()?;
+            let mut next: Value = serde_json::from_str(&raw).ok()?;
+            f(&mut next);
+            next["id"] = json!(id);
+            next["updatedAt"] = json!(now_iso());
+            c.execute("UPDATE docs SET doc=?3 WHERE collection=?1 AND id=?2",
+                rusqlite::params![collection, id, next.to_string()]).unwrap();
+            Some(next)
+        })?;
         self.emit(BusEvent::Change {
-            kind: "update".into(),
-            collection: collection.into(),
-            id: Some(id.into()),
-            doc: Some(next.clone()),
+            kind: "update".into(), collection: collection.into(),
+            id: Some(id.into()), doc: Some(next.clone()),
         });
         Some(next)
     }
 
     pub async fn remove(&self, collection: &str, id: &str) -> bool {
-        let n = self.with(|c| {
-            c.execute(
-                "DELETE FROM docs WHERE collection=?1 AND id=?2",
-                rusqlite::params![collection, id],
-            )
-            .unwrap()
+        let doc = self.with(|c| {
+            let raw: String = c.query_row(
+                "SELECT doc FROM docs WHERE collection=?1 AND id=?2",
+                rusqlite::params![collection, id], |r| r.get(0)
+            ).ok()?;
+            c.execute("DELETE FROM docs WHERE collection=?1 AND id=?2",
+                rusqlite::params![collection, id]).unwrap();
+            serde_json::from_str::<Value>(&raw).ok()
         });
-        if n > 0 {
+        if let Some(doc) = doc {
             self.emit(BusEvent::Change {
-                kind: "remove".into(),
-                collection: collection.into(),
-                id: Some(id.into()),
-                doc: None,
+                kind: "remove".into(), collection: collection.into(),
+                id: Some(id.into()), doc: Some(doc),
             });
+            true
+        } else {
+            false
         }
-        n > 0
+    }
+
+    /// Краткоживущий доступ к одной демонстрационной ВМ для отдельного Chromium.
+    /// Маркер не хранится в SQLite и не выдаётся в списках платформы.
+    pub fn issue_demo_token(&self, vm_id: &str) -> String {
+        let mut tokens = self.demo_tokens.lock().unwrap();
+        let now = Instant::now();
+        tokens.retain(|_, (_, expiry)| *expiry > now);
+        let token = crate::util::rand_token(32);
+        tokens.insert(token.clone(), (vm_id.into(), now + Duration::from_secs(30 * 60)));
+        token
+    }
+
+    pub fn valid_demo_token(&self, vm_id: &str, token: &str) -> bool {
+        self.demo_tokens.lock().unwrap().get(token)
+            .is_some_and(|(id, expiry)| id == vm_id && *expiry > Instant::now())
     }
 
     /// Журнал кольцевым буфером (лимит 800, как в прототипе).
     pub async fn log(&self, mut entry: Value) -> Value {
         if entry.get("id").is_none() {
             entry["id"] = json!(uid("lg"));
+        }
+        // Записи без workspaceId в старой модели попадали в чужие журналы.
+        if entry["workspaceId"].as_str().is_none() {
+            let scope = if let Some(run_id) = entry["runId"].as_str() {
+                self.get("runs", run_id).await
+            } else if let Some(stand_id) = entry["standId"].as_str() {
+                self.get("stands", stand_id).await
+            } else { None };
+            if let Some(scope) = scope { entry["workspaceId"] = scope["workspaceId"].clone(); }
         }
         entry["ts"] = json!(now_iso());
         if entry.get("level").is_none() {
@@ -274,5 +300,42 @@ impl Store {
             id: None,
             doc: None,
         });
+    }
+}
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_updates_do_not_lose_fields() {
+        let store = Store::open(":memory:");
+        let row = store.insert("stands", json!({"a":0,"b":0})).await;
+        let id = row["id"].as_str().unwrap().to_owned();
+        let mut jobs = Vec::new();
+        for field in ["a", "b"] {
+            let store = store.clone();
+            let id = id.clone();
+            jobs.push(tokio::spawn(async move {
+                for _ in 0..50 {
+                    store.update_with("stands", &id, |r| {
+                        let v = r[field].as_i64().unwrap();
+                        r[field] = json!(v + 1);
+                    }).await.unwrap();
+                }
+            }));
+        }
+        for j in jobs { j.await.unwrap(); }
+        let row = store.get("stands", &id).await.unwrap();
+        assert_eq!(row["a"], 50);
+        assert_eq!(row["b"], 50);
+    }
+
+    #[test]
+    fn demo_tokens_are_scoped_to_vm() {
+        let store = Store::open(":memory:");
+        let token = store.issue_demo_token("vm1");
+        assert!(store.valid_demo_token("vm1", &token));
+        assert!(!store.valid_demo_token("vm2", &token));
+        assert!(!store.valid_demo_token("vm1", "unknown"));
     }
 }

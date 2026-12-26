@@ -118,6 +118,7 @@ pub struct Browser {
 pub struct Page {
     pub cdp: Arc<Cdp>,
     pub target_id: String,
+    context_id: String,
     pub session_id: String,
 }
 
@@ -129,7 +130,8 @@ impl Page {
     }
 
     pub async fn navigate(&self, url: &str) -> Result<(), CdpError> {
-        self.call("Page.navigate", json!({ "url": url })).await?;
+        let result = self.call("Page.navigate", json!({ "url": url })).await?;
+        if let Some(error) = result["errorText"].as_str() { return Err(CdpError::Protocol(error.to_owned())); }
         Ok(())
     }
 
@@ -160,10 +162,9 @@ impl Page {
     pub async fn wait_ready(&self, timeout: Duration) -> Result<(), CdpError> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let state = self
-                .evaluate("document.readyState")
-                .await
-                .ok()
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let state = tokio::time::timeout(remaining, self.evaluate("document.readyState"))
+                .await.ok().and_then(Result::ok)
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_default();
             if state == "interactive" || state == "complete" {
@@ -179,7 +180,7 @@ impl Page {
     pub async fn close(&self) {
         let _ = self
             .cdp
-            .call("Target.closeTarget", json!({ "targetId": self.target_id }))
+            .call("Target.disposeBrowserContext", json!({ "browserContextId": self.context_id }))
             .await;
     }
 }
@@ -204,7 +205,6 @@ impl Browser {
             "--remote-debugging-port=0",
             "--no-first-run",
             "--no-default-browser-check",
-            "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-gpu",
             "--renderer-process-limit=2",
@@ -217,6 +217,8 @@ impl Browser {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+
+        if std::env::var("RL_CHROMIUM_NO_SANDBOX").as_deref() == Ok("1") { cmd.arg("--no-sandbox"); }
 
         // Отдельная группа процессов: на Unix добиваем всё дерево Chromium.
         #[cfg(unix)]
@@ -246,6 +248,9 @@ impl Browser {
         .map_err(|_| CdpError::Timeout("запуск Chromium".into()))?
         .ok_or_else(|| CdpError::Transport("Chromium не сообщил DevTools ws".into()))?;
 
+        // Chromium продолжает писать stderr после запуска. Дренируем pipe,
+        // иначе заполненный буфер может заблокировать сам Chromium.
+        tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
         let cdp = Arc::new(Cdp::connect(&ws_url).await?);
         Ok(Self {
             child,
@@ -257,34 +262,22 @@ impl Browser {
 
     /// Новая страница: about:blank, домены Page и Runtime включены.
     pub async fn new_page(&self) -> Result<Page, CdpError> {
-        let t = self
-            .cdp
-            .call("Target.createTarget", json!({ "url": "about:blank" }))
-            .await?;
-        let target_id = t["targetId"].as_str().unwrap_or_default().to_string();
-        let a = self
-            .cdp
-            .call(
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-            )
-            .await?;
-        let session_id = a["sessionId"].as_str().unwrap_or_default().to_string();
-        let page = Page {
-            cdp: self.cdp.clone(),
-            target_id,
-            session_id,
-        };
-        page.call("Page.enable", json!({})).await?;
-        page.call("Runtime.enable", json!({})).await?;
-        // Viewport как в прототипе: иначе элементы уходят за нижний край окна
-        // и клики по геометрии промахиваются.
-        page.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": false }),
-        )
-        .await?;
-        Ok(page)
+        let ctx = self.cdp.call("Target.createBrowserContext", json!({})).await?;
+        let context_id = ctx["browserContextId"].as_str().ok_or_else(|| CdpError::Protocol("нет browserContextId".into()))?.to_owned();
+        // Раздельные cookie/storage на каждую запись и прогон.
+        let result = async {
+            let t = self.cdp.call("Target.createTarget", json!({ "url": "about:blank", "browserContextId": context_id })).await?;
+            let target_id = t["targetId"].as_str().ok_or_else(|| CdpError::Protocol("нет targetId".into()))?.to_owned();
+            let a = self.cdp.call("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true })).await?;
+            let session_id = a["sessionId"].as_str().ok_or_else(|| CdpError::Protocol("нет sessionId".into()))?.to_owned();
+            let page = Page { cdp: self.cdp.clone(), target_id, session_id, context_id: context_id.clone() };
+            page.call("Page.enable", json!({})).await?;
+            page.call("Runtime.enable", json!({})).await?;
+            page.call("Emulation.setDeviceMetricsOverride", json!({ "width": 1920, "height": 1080, "deviceScaleFactor": 1, "mobile": false })).await?;
+            Ok(page)
+        }.await;
+        if result.is_err() { let _ = self.cdp.call("Target.disposeBrowserContext", json!({ "browserContextId": context_id })).await; }
+        result
     }
 
     pub async fn close(&mut self) {

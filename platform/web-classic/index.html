@@ -63,11 +63,11 @@
 /* Возврат к новому UI — единственное дополнение к классическому интерфейсу. */
 (function () {
   var b = document.createElement('button');
-  b.textContent = '← Новый интерфейс';
+  b.textContent = '← Рабочий стол A+B';
   b.style.cssText = 'position:fixed;left:14px;bottom:14px;z-index:999;padding:6px 12px;border-radius:7px;border:1px solid #26303c;background:#1a212a;color:#e9edf3;font:12px sans-serif;cursor:pointer';
   b.onclick = async function () {
     try {
-      await fetch('/api/ui', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': (window.RL && RL.state.csrf) || '' }, body: JSON.stringify({ mode: 'new' }) });
+      await fetch('/api/ui', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': (window.RL && RL.state.csrf) || '' }, body: JSON.stringify({ mode: 'workspace' }) });
     } catch (e) { /* ignore */ }
     location.reload();
   };

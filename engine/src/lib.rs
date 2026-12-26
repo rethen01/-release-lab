@@ -17,7 +17,7 @@ pub use model::{
     RecordedAction, RoleName, Step,
 };
 pub use replay::{
-    execute_steps, execute_steps_with, ReplayOutcome, StepCb, StepResult, StepStatus,
+    execute_steps, execute_steps_with, execute_steps_cancellable, ReplayOutcome, StepCb, StepResult, StepStatus,
 };
 pub use session::{KeyInput, MouseInput, Session, SessionEvent, SessionOptions};
 

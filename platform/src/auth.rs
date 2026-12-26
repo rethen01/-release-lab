@@ -41,9 +41,12 @@ fn expires_at() -> String {
 }
 
 pub async fn login(store: &Store, name: &str, password: &str) -> Option<Session> {
+    if name.len() > 128 || password.len() > 1024 { return None; }
     let users = store.list("users", &[]).await;
     let user = users.iter().find(|u| u["name"].as_str() == Some(name))?;
-    if !verify_password(password, user["passHash"].as_str()?) {
+    let candidate = password.to_owned();
+    let hash = user["passHash"].as_str()?.to_owned();
+    if !tokio::task::spawn_blocking(move || verify_password(&candidate, &hash)).await.ok()? {
         return None;
     }
     let sid = rand_token(24);
@@ -83,17 +86,23 @@ pub async fn logout(store: &Store, sid: &str) {
     store.remove("sessions", sid).await;
 }
 
-pub async fn change_password(store: &Store, user_id: &str, current: &str, next: &str) -> Result<(), String> {
+pub async fn change_password(store: &Store, user_id: &str, sid: &str, current: &str, next: &str) -> Result<(), String> {
     let user = store.get("users", user_id).await.ok_or("пользователь не найден")?;
-    if !verify_password(current, user["passHash"].as_str().unwrap_or("")) {
+    if current.len() > 1024 || next.len() > 1024 { return Err("слишком длинный пароль".into()); }
+    let candidate = current.to_owned();
+    let old_hash = user["passHash"].as_str().unwrap_or("").to_owned();
+    if !tokio::task::spawn_blocking(move || verify_password(&candidate, &old_hash)).await.map_err(|_| "ошибка проверки пароля")? {
         return Err("текущий пароль неверен".into());
     }
     if next.len() < 8 {
         return Err("новый пароль должен быть не короче 8 символов".into());
     }
-    store
-        .update("users", user_id, json!({ "passHash": hash_password(next) }))
-        .await;
+    let next = next.to_owned();
+    let hash = tokio::task::spawn_blocking(move || hash_password(&next)).await.map_err(|_| "ошибка хеширования")?;
+    store.update("users", user_id, json!({ "passHash": hash })).await.ok_or("пользователь не найден")?;
+    for session in store.list("sessions", &[("userId", user_id)]).await {
+        if let Some(other) = session["id"].as_str() { if other != sid { store.remove("sessions", other).await; } }
+    }
     Ok(())
 }
 
@@ -121,10 +130,12 @@ pub fn sid_from_cookie(header: Option<&str>) -> Option<String> {
     None
 }
 
+fn secure_cookie() -> &'static str { if std::env::var("RL_COOKIE_SECURE").as_deref() == Ok("1") { "; Secure" } else { "" } }
+
 pub fn set_cookie_header(sid: &str) -> String {
-    format!("{COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}")
+    format!("{COOKIE}={sid}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{}", secure_cookie())
 }
 
 pub fn clear_cookie_header() -> String {
-    format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    format!("{COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}", secure_cookie())
 }

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -78,12 +79,24 @@ pub async fn execute_steps_with(
     values: &HashMap<String, String>,
     on_step: Option<StepCb>,
 ) -> Result<ReplayOutcome, CdpError> {
+    execute_steps_cancellable(browser, url, steps, values, on_step, None).await
+}
+
+/// Отмена проверяется между шагами; текущий шаг ограничен STEP_TIMEOUT.
+pub async fn execute_steps_cancellable(
+    browser: &Browser,
+    url: &str,
+    steps: &[Step],
+    values: &HashMap<String, String>,
+    on_step: Option<StepCb>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ReplayOutcome, CdpError> {
+    crate::model::validate_steps(steps).map_err(CdpError::Protocol)?;
     let page = browser.new_page().await?;
-    page.call(
-        "Page.addScriptToEvaluateOnNewDocument",
-        json!({ "source": REPLAY_JS }),
-    )
-    .await?;
+    if let Err(e) = page.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": REPLAY_JS })).await {
+        page.close().await;
+        return Err(e);
+    }
 
     let mut results: Vec<StepResult> = Vec::new();
     let mut ok = true;
@@ -109,6 +122,13 @@ pub async fn execute_steps_with(
     }
 
     for (i, s) in steps.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            ok = false;
+            results.extend(steps[i..].iter().map(|rest| StepResult {
+                title: rest.title.clone(), status: StepStatus::Skipped, ms: 0, error: None, output: None,
+            }));
+            break;
+        }
         let t0 = Instant::now();
         let res = tokio::time::timeout(STEP_TIMEOUT, run_step(&page, s, values)).await;
         let err = match res {
@@ -196,6 +216,10 @@ async fn run_step(
         }
         ActionType::Click => {
             click_at(page, &info).await?;
+            // Демо-страница сигнализирует о подтверждённой сервером записи;
+            // ошибка запроса не должна превращаться в успешный шаг.
+            let saved = page.evaluate("window.__rlSavePending ? window.__rlSavePending.then(() => !!window.__rlSavedConfig) : true").await?;
+            if saved == false { return Err(CdpError::Protocol("не удалось сохранить конфигурацию".into())); }
         }
         ActionType::Check | ActionType::Uncheck => {
             let want = s.kind == ActionType::Check;

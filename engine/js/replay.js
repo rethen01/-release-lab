@@ -17,6 +17,8 @@
     if (loc.strategy === 'testid') {
       return Array.from(document.querySelectorAll('[data-testid="' + CSS.escape(loc.value) + '"]'));
     }
+    if (loc.strategy === 'id') { const el = document.getElementById(loc.value); return el ? [el] : []; }
+    if (loc.strategy === 'name') return Array.from(document.getElementsByName(loc.value));
     if (loc.strategy === 'placeholder') {
       return Array.from(document.querySelectorAll('input[placeholder],textarea[placeholder]'))
         .filter(el => norm(el.placeholder).includes(norm(loc.value)));

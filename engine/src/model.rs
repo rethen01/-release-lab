@@ -167,7 +167,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), String> {
         let n = i + 1;
         if !matches!(
             s.locator.strategy.as_str(),
-            "testid" | "label" | "placeholder" | "role" | "css"
+            "testid" | "label" | "id" | "name" | "placeholder" | "role" | "css"
         ) {
             return Err(format!(
                 "шаг {n}: неизвестная стратегия локатора «{}»",
@@ -187,6 +187,7 @@ pub fn validate_steps(steps: &[Step]) -> Result<(), String> {
                 .as_deref()
                 .map(|p| !p.trim().is_empty())
                 .unwrap_or(false);
+            if has_param && s.value.is_some() { return Err(format!("шаг {n}: значение и параметр взаимоисключающие")); }
             if !has_param && s.value.is_none() {
                 return Err(format!(
                     "шаг {n}: у fill/select должно быть значение или непустой параметр"

@@ -46,10 +46,10 @@ const OPS: &[(&str, Op)] = &[
     ("Перезапустить службу", Op { api: "ssh: systemctl restart pam", min: 500, max: 1000, out: "active (running); версия 24.4.0" }),
 ];
 
-const FALLBACK: Op = Op { api: "ssh", min: 500, max: 1100, out: "ok" };
-
 pub async fn perform(title: &str, vm_name: &str) -> HvResult {
-    let op = OPS.iter().find(|(t, _)| *t == title).map(|(_, o)| o).unwrap_or(&FALLBACK);
+    let Some(op) = OPS.iter().find(|(t, _)| *t == title).map(|(_, o)| o) else {
+        return HvResult { ok: false, ms: 0, output: format!("Неизвестная операция гипервизора: {title}"), simulated: true };
+    };
     let ms = rand::thread_rng().gen_range(op.min..=op.max);
     tokio::time::sleep(Duration::from_millis(ms)).await;
     let body = op.out.replace("{vm}", vm_name);

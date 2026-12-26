@@ -2,13 +2,13 @@
 //! Поддерживает flatten-сессии (sessionId) — страницы живут в одном соединении с браузером.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 #[derive(Debug, Clone)]
@@ -32,11 +32,17 @@ pub enum CdpError {
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CdpError>>>>>;
 
+struct PendingGuard { pending: Pending, id: u64 }
+impl Drop for PendingGuard {
+    fn drop(&mut self) { self.pending.lock().unwrap().remove(&self.id); }
+}
+
 pub struct Cdp {
     out: mpsc::UnboundedSender<Message>,
     pending: Pending,
     events: broadcast::Sender<CdpEvent>,
     next_id: AtomicU64,
+    closed: Arc<AtomicBool>,
 }
 
 impl Cdp {
@@ -48,6 +54,8 @@ impl Cdp {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let (ev_tx, _) = broadcast::channel(1024);
+        let closed = Arc::new(AtomicBool::new(false));
+        let reader_closed = closed.clone();
 
         tokio::spawn(async move {
             while let Some(msg) = out_rx.recv().await {
@@ -69,7 +77,7 @@ impl Cdp {
                             Err(_) => continue,
                         };
                         if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
-                            let mut map = p2.lock().await;
+                            let mut map = p2.lock().unwrap();
                             if let Some(tx) = map.remove(&id) {
                                 let res = if let Some(err) = v.get("error") {
                                     Err(CdpError::Protocol(
@@ -98,7 +106,8 @@ impl Cdp {
                     _ => {}
                 }
             }
-            let mut map = p2.lock().await;
+            reader_closed.store(true, Ordering::SeqCst);
+            let mut map = p2.lock().unwrap();
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(CdpError::Closed));
             }
@@ -110,6 +119,7 @@ impl Cdp {
             pending,
             events: ev_tx,
             next_id: AtomicU64::new(1),
+            closed,
         })
     }
 
@@ -151,7 +161,13 @@ impl Cdp {
             msg["sessionId"] = json!(s);
         }
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) { return Err(CdpError::Closed); }
+            pending.insert(id, tx);
+        }
+        // В том числе при timeout/drop внешнего future (например, отмена шага).
+        let _guard = PendingGuard { pending: self.pending.clone(), id };
         self.out
             .send(Message::Text(msg.to_string()))
             .map_err(|_| CdpError::Closed)?;
@@ -159,7 +175,6 @@ impl Cdp {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(CdpError::Closed),
             Err(_) => {
-                self.pending.lock().await.remove(&id);
                 Err(CdpError::Timeout(method.to_string()))
             }
         }

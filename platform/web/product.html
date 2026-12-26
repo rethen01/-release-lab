@@ -80,6 +80,7 @@
         <label for="tls">Использовать TLS при подключении к серверу управления</label>
       </div>
       <button type="button" id="saveBtn" data-testid="save">Сохранить настройки</button>
+      <p id="saveError" class="hidden" role="alert" style="color:#b91c1c">Не удалось сохранить настройки. Повторите попытку.</p>
     </form>
     <div class="ok hidden" id="ok" data-testid="result">
       <h2>Настройки сохранены</h2>
@@ -88,7 +89,9 @@
   </div>
 </div>
 <script>
-  var VM_ID = '{{VM_ID}}';
+  var VM_ID = {{VM_ID}};
+  var DEMO_TOKEN = {{DEMO_TOKEN}};
+  var CSRF = {{CSRF}};
   var CONFIG = {{CONFIG}};
   var f = document.getElementById('f');
   ['hostname','domainController','domain','region','managementServer'].forEach(function (k) {
@@ -121,11 +124,13 @@
       managementServer: f.elements.managementServer.value,
       tls: f.elements.tls.checked
     };
-    window.__rlSavedConfig = cfg;
-    render(cfg);
-    fetch('../api/vm/' + VM_ID + '/config', {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg)
-    }).catch(function () {});
+    window.__rlSavedConfig = null;
+    document.getElementById('saveError').classList.add('hidden');
+    window.__rlSavePending = fetch('../api/vm/' + encodeURIComponent(VM_ID) + '/config' + (DEMO_TOKEN ? '?demo_token=' + encodeURIComponent(DEMO_TOKEN) : ''), {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': CSRF }, body: JSON.stringify(cfg)
+    }).then(function (response) { if (!response.ok) throw new Error('HTTP ' + response.status); return response.json(); })
+      .then(function (saved) { window.__rlSavedConfig = saved; render(saved); })
+      .catch(function () { window.__rlSavedConfig = null; document.getElementById('ok').classList.add('hidden'); document.getElementById('saveError').classList.remove('hidden'); });
   }
 
   document.getElementById('saveBtn').addEventListener('click', save);

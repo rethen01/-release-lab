@@ -222,13 +222,12 @@ impl Session {
         opts: SessionOptions,
     ) -> Result<(Self, mpsc::UnboundedReceiver<SessionEvent>), CdpError> {
         let page = browser.new_page().await?;
-        page.call("Runtime.addBinding", json!({ "name": "__rlRecord" }))
-            .await?;
-        page.call(
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({ "source": RECORDER_JS }),
-        )
-        .await?;
+        let setup = async {
+            page.call("Runtime.addBinding", json!({ "name": "__rlRecord" })).await?;
+            page.call("Page.addScriptToEvaluateOnNewDocument", json!({ "source": RECORDER_JS })).await?;
+            Ok::<(), CdpError>(())
+        }.await;
+        if let Err(e) = setup { page.close().await; return Err(e); }
 
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (tx, rx) = mpsc::unbounded_channel();
@@ -241,15 +240,16 @@ impl Session {
             cdp_events,
         ));
 
-        page.navigate(url).await?;
-        page.wait_ready(Duration::from_secs(20)).await?;
+        if let Err(e) = async { page.navigate(url).await?; page.wait_ready(Duration::from_secs(20)).await }.await {
+            pump.abort(); page.close().await; return Err(e);
+        }
 
         let screencast = if opts.lite {
             json!({ "format": "jpeg", "quality": 55, "maxWidth": 1100, "maxHeight": 700, "everyNthFrame": 1 })
         } else {
-            json!({ "format": "jpeg", "quality": 62, "maxWidth": 1280, "maxHeight": 800, "everyNthFrame": 1 })
+            json!({ "format": "jpeg", "quality": 80, "maxWidth": 1920, "maxHeight": 1080, "everyNthFrame": 1 })
         };
-        page.call("Page.startScreencast", screencast).await?;
+        if let Err(e) = page.call("Page.startScreencast", screencast).await { pump.abort(); page.close().await; return Err(e); }
 
         let url_now = page
             .evaluate("location.href")
@@ -421,6 +421,7 @@ async fn pump_task(
                             Ok(a) => a,
                             Err(_) => continue,
                         };
+                        if a.secret { a.value = None; }
                         a.ts = now_ms();
                         let mut st = shared.lock().await;
                         a.id = format!("a{}", st.actions.len() + 1);

@@ -597,7 +597,9 @@
           if (a.secret || a._param) {
             const key = (a._param || paramKey(a)).trim();
             s.param = key;
-            params.push({ key, label: (a.title || '').replace(/^Заполнить «|»$/g, ''), example: a.secret ? '' : a.value, secret: !!a.secret });
+            const existing = params.find(p => p.key === key);
+              if (existing) { existing.secret = existing.secret || !!a.secret; if (existing.secret) existing.example = ''; }
+              else params.push({ key, label: (a.title || '').replace(/^Заполнить «|»$/g, ''), example: a.secret ? '' : (a.value ?? ''), secret: !!a.secret });
           } else s.value = a.value;
         }
         steps.push(s);

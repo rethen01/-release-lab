@@ -64,7 +64,12 @@ pub const INITIAL_ACCOUNTS: [(&str, &str, &str); 3] = [
     ("m.sidorova", "М. Сидорова", "sidorova-lab-24"),
 ];
 
+/// Фиксированные учётки оставлены только для воспроизводимых интеграционных тестов.
 pub async fn seed(store: &Store) {
+    seed_with_accounts(store, &INITIAL_ACCOUNTS).await;
+}
+
+pub async fn seed_with_accounts(store: &Store, accounts: &[(&str, &str, &str)]) {
     let lab = store
         .insert(
             "workspaces",
@@ -149,7 +154,7 @@ pub async fn seed(store: &Store) {
         .insert(
             "scenarios",
             json!({ "workspaceId": lab["id"], "name": "Первичная настройка коллектора", "product": "PAM", "version": "24.4.0",
-                "description": "Только веб-настройка: записано рекордером, значения вынесены в параметры",
+                "description": "Только веб-настройка: записано рекордером, значения вынесены в параметры", "allowedRoles": ["collector"],
                 "params": params, "stages": [stage("st_conf", "config", "Первоначальная настройка", web_steps(true))] }),
         )
         .await;
@@ -222,7 +227,7 @@ pub async fn seed(store: &Store) {
     store.insert("integrations", json!({ "workspaceId": acc["id"], "kind": "grafana", "name": "Grafana · приёмка", "url": "https://grafana.lab.local/d/stands", "status": "connected", "mode": "simulation" })).await;
 
     // Учётки (фаза 3): Argon2id-хеши начальных паролей.
-    for (name, display, pass) in INITIAL_ACCOUNTS {
+    for &(name, display, pass) in accounts {
         let hash = crate::auth::hash_password(pass);
         store
             .insert(
