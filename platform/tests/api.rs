@@ -314,3 +314,47 @@ async fn workspace_ab_role_and_pipeline_contract() {
     let bad = app.patch(&format!("/api/scenarios/{}",sc["id"].as_str().unwrap()),json!({"allowedRoles":[]})).await;
     assert_eq!(bad.status(),StatusCode::BAD_REQUEST);
 }
+
+/// Typed OS steps are stored and executed by the existing RunEngine in explicit simulation.
+#[tokio::test]
+async fn os_install_builder_contract() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let app = start_app().await;
+    let boot = app.get("/api/bootstrap").await;
+    assert!(boot["infraOperations"].as_array().unwrap().iter().any(|o| o["id"]=="wait_screen"));
+    let ws = app.post_ok("/api/workspaces",json!({"name":"OS test","product":"Atlas","kind":"lab"})).await;
+    let stand = app.post_ok("/api/stands",json!({"workspaceId":ws["id"],"name":"OS group","product":"Atlas","vms":[{"name":"master","role":"master"}]})).await;
+    let step = |operation:&str,args:Value| json!({"type":"infra","title":operation,"operation":operation,"args":args});
+    let steps = vec![
+        step("create_vm",json!({"node":"pve","storage":"local-lvm","bridge":"vmbr0","cpu":"2","ram_mb":"4096","disk_gb":"32"})),
+        step("attach_iso",json!({"iso":{"param":"iso"}})),
+        step("start_vm",json!({})),
+        step("wait_screen",json!({"expected":"Install","timeout_s":"60"})),
+        step("send_key",json!({"key":"Enter"})),
+        step("wait_screen",json!({"expected":"Confirm","timeout_s":"60"})),
+        step("send_key",json!({"key":"Enter"})),
+        step("wait_install",json!({"expected":"Done","timeout_s":"1800"})),
+        step("boot_disk",json!({})),
+        step("wait_login",json!({"expected":"login:","timeout_s":"120"})),
+        step("get_ip",json!({"timeout_s":"60"})),
+        step("check_tcp",json!({"port":"22","timeout_s":"30"})),
+        step("snapshot",json!({"snapshot":"os-installed"})),
+    ];
+    let sc = app.post_ok("/api/scenarios",json!({"name":"OS clean","workspaceId":ws["id"],"product":"Atlas","allowedRoles":["master"],"params":[{"key":"iso","label":"ISO","example":"local:iso/os.iso","secret":false}],"stages":[{"id":"st_os","type":"os","name":"OS","steps":steps}]})).await;
+    let invalid = app.post("/api/runs",json!({"standId":stand["id"],"vmId":stand["vms"][0]["id"],"scenarioId":sc["id"],"values":{"iso":"bad"}})).await;
+    assert_eq!(invalid.status(),StatusCode::BAD_REQUEST);
+    let run = app.post_ok("/api/runs",json!({"standId":stand["id"],"vmId":stand["vms"][0]["id"],"scenarioId":sc["id"],"values":{"iso":"local:iso/os.iso"}})).await;
+    let finished = app.wait_run(run["id"].as_str().unwrap(),40).await;
+    assert_eq!(finished["status"],"ok");
+    let results=finished["stages"][0]["steps"].as_array().unwrap();
+    assert_eq!(results.len(),13);
+    assert!(results.iter().all(|s|s["status"]=="ok"&&s["simulated"]==true));
+    assert!(results[4]["output"].as_str().unwrap().contains("Enter"));
+    assert!(results[12]["output"].as_str().unwrap().contains("os-installed"));
+
+    let bad_sc=app.post_ok("/api/scenarios",json!({"name":"Bad order","workspaceId":ws["id"],"product":"Atlas","params":[],"stages":[{"id":"st_os","type":"os","name":"OS","steps":[step("send_key",json!({"key":"Enter"})),step("snapshot",json!({"snapshot":"bad"}))]}]})).await;
+    let run=app.post_ok("/api/runs",json!({"standId":stand["id"],"vmId":stand["vms"][0]["id"],"scenarioId":bad_sc["id"],"values":{}})).await;
+    let finished=app.wait_run(run["id"].as_str().unwrap(),20).await;
+    assert_eq!(finished["status"],"error");
+    assert_eq!(finished["stages"][0]["steps"][1]["status"],"skipped");
+}

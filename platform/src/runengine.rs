@@ -87,6 +87,7 @@ impl RunEngine {
         if !values.as_object().is_some_and(|o| o.values().all(Value::is_string)) {
             return Err("values должен быть объектом строковых параметров".into());
         }
+        crate::osinstall::preflight(&scenario, &values)?;
         let stored_values = crate::api::public_values(&scenario, &values);
         let trigger = b["trigger"].as_str().unwrap_or("ivk").to_string();
         let stages: Vec<Value> = scenario["stages"]
@@ -244,6 +245,7 @@ impl RunEngine {
     ) -> Result<(), String> {
         let stages = scenario["stages"].as_array().unwrap();
         let mut failed = false;
+        let mut infra = crate::osinstall::SimState::default();
 
         for (si, stage) in stages.iter().enumerate() {
             if ctl.load(Ordering::SeqCst) {
@@ -357,11 +359,13 @@ impl RunEngine {
                     }
                     self.patch_step(run_id, si, i, json!({ "title": step["title"], "status": "running" }))
                         .await;
-                    let r = driver::perform(
-                        step["title"].as_str().unwrap_or(""),
-                        vm["name"].as_str().unwrap_or("vm"),
-                    )
-                    .await;
+                    let r = if step["type"] == "infra" {
+                        // Explicit current simulation: do not claim a real hypervisor action.
+                        let op = crate::osinstall::resolve_step(step, scenario, values)?;
+                        infra.perform(&op, vm["name"].as_str().unwrap_or("vm")).await
+                    } else {
+                        driver::perform(step["title"].as_str().unwrap_or(""), vm["name"].as_str().unwrap_or("vm")).await
+                    };
                     self.patch_step(
                         run_id,
                         si,

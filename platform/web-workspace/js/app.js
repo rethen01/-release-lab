@@ -229,13 +229,87 @@
   function renderTop(){
     normalize();renderTree();
     $('#driverLabel').textContent=S.data.hypervisor==='simulation'?'●  Гипервизор: симуляция':'Гипервизор: '+(S.data.hypervisor||'—');
-    document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.screen===S.screen));
+    document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on',b.dataset.screen===S.screen||(S.screen==='os-editor'&&b.dataset.screen==='scenarios')));
   }
   function go(screen){S.screen=screen;renderTop();render();window.scrollTo({top:0})}
   document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>go(b.dataset.screen));
   function render(){const root=$('#view');root.innerHTML='';if(!S.data)return;normalize();
-    if(S.screen==='stands')renderStands(root);else if(S.screen==='scenarios')renderScenarios(root);else if(S.screen==='pipeline')renderPipeline(root);else renderHistory(root);
+    if(S.screen==='pve-lab')renderPveLab(root);else if(S.screen==='stands')renderStands(root);else if(S.screen==='scenarios')renderScenarios(root);else if(S.screen==='pipeline')renderPipeline(root);else if(S.screen==='os-editor')renderOsEditor(root);else renderHistory(root);
     if(A.queue?.running||A.queue?.status)root.appendChild(queuePanel());
+  }
+  // Experiment state stays in memory; no changes to the scenario DB.
+  const PL={info:null,vmid:null,busy:false,error:'',image:null,steps:[],final:null,result:null,key:'ret'};
+  const pveKeys={ret:'Enter',up:'↑',down:'↓',left:'←',right:'→',tab:'Tab',esc:'Escape',spc:'Space'};
+  function plRender(){if(S.screen==='pve-lab')render();}
+  async function plCall(fn){
+    if(PL.busy)return;PL.busy=true;PL.error='';plRender();
+    try{await fn()}catch(e){PL.error=e.message;}finally{PL.busy=false;plRender();}
+  }
+  function pveInventory(){return plCall(async()=>{
+    PL.info=await api.get('pve-lab/inventory');
+    if(!PL.info.vms.some(v=>v.vmid===PL.vmid))PL.vmid=PL.info.vms[0]?.vmid??null;
+  })}
+  function pveCapture(){return plCall(async()=>{
+    const r=await api.post('pve-lab/experiment',{action:'capture',vmid:PL.vmid});
+    PL.result=r;
+    if(!r.ok||!r.image)throw new Error(r.message||'Контрольный кадр не получен');
+    PL.image=r.image;
+  })}
+  function pveReplay(){
+    const vm=PL.info?.vms.find(v=>v.vmid===PL.vmid);
+    if(!vm||!PL.steps.length||!PL.final)return;
+    const c=input({placeholder:String(vm.vmid)});
+    modal({title:'Настоящее выполнение на ВМ '+vm.vmid,sub:'Движок отправит клавиши в реальный установщик. Проверьте, что ВМ тестовая, имеет пустой диск и открыто начальное меню. Введите VMID для подтверждения.',body:field('VMID',c),okText:'Запустить',onOk:()=>{
+      if(c.value.trim()!==String(vm.vmid))throw new Error('VMID не совпадает');
+      closeModal();
+      plCall(async()=>{PL.result=await api.post('pve-lab/experiment',{action:'replay',vmid:vm.vmid,confirm:c.value.trim(),steps:PL.steps,final:PL.final});if(!PL.result.ok)throw new Error(PL.result.message||'Проверка не прошла')});
+    }});
+  }
+  function plImage(img,alt){return img?el('img',{src:'data:image/png;base64,'+img,alt,class:'pl-image'}):el('div',{class:'pl-empty',text:'Контрольный экран ещё не снят'});}
+  function renderPveLab(root){
+    root.appendChild(el('div',{class:'wb-heading'},[
+      el('div',{},[el('h1',{text:'Лаборатория ОС'}),el('p',{class:'sub',text:'Экспериментальная реальная интеграция Proxmox + os-autoinst. Сценарии платформы не изменяются.'})]),
+      badge('Реальный режим · без симуляции','good')
+    ]));
+    root.appendChild(el('div',{class:'os-warning',text:'Только выделенные тестовые ВМ из разрешённого списка. Запуск и ISO настраиваются в Proxmox; здесь мы проверяем соединение, контрольные экраны и воспроизведение клавиш.'}));
+    if(PL.error)root.appendChild(el('div',{class:'pl-error',role:'alert',text:PL.error}));
+    root.appendChild(box('1. Подключение Proxmox',[
+      el('p',{class:'sub',text:PL.info?'Открыто защищённое соединение с Proxmox '+PL.info.version+'. Движок: '+(PL.info.engine?'isotovideo найден':'isotovideo не установлен'):'Настройте локальный конфигурационный файл и RL_PVE_OPERATOR. Пароли не вводятся в браузере.'}),
+      B(PL.busy?'Выполняется…':PL.info?'Обновить список':'Проверить подключение',pveInventory,'btn primary',PL.busy)
+    ]));
+    if(!PL.info)return;
+    const chosen=PL.info.vms.find(v=>v.vmid===PL.vmid);
+    const sel=el('select',{onchange:e=>{PL.vmid=+e.target.value;PL.image=null;PL.result=null;plRender()}},PL.info.vms.map(v=>el('option',{value:v.vmid,text:v.vmid+' · '+(v.name||'ВМ')+' · '+v.node+' · '+v.status})));
+    sel.value=String(PL.vmid??'');sel.disabled=PL.busy;
+    const actions=[field('Разрешённая QEMU ВМ',sel),el('p',{class:'sub',text:'Подготовьте пустую тестовую ВМ и запустите её с нужным ISO. Для ручного перехода между экранами используйте отдельную консоль Proxmox.'})];
+    if(chosen){
+      const u=new URL(PL.info.url);u.searchParams.set('console','kvm');u.searchParams.set('novnc','1');u.searchParams.set('vmid',chosen.vmid);u.searchParams.set('node',chosen.node);
+      actions.push(el('a',{class:'btn',href:u.href,target:'_blank',rel:'noopener noreferrer',text:'Открыть консоль Proxmox ↗'}));
+    }
+    root.appendChild(box('2. ВМ для эксперимента',actions));
+    const key=el('select',{onchange:e=>PL.key=e.target.value},Object.entries(pveKeys).map(([v,t])=>el('option',{value:v,text:t})));key.value=PL.key;
+    root.appendChild(el('div',{class:'pl-grid'},[
+      box('3. Захват реального экрана',[
+        el('p',{class:'sub',text:'Закройте ручную VNC-консоль перед захватом: открытие новой сессии может прервать предыдущую.'}),
+        plImage(PL.image,'Экран тестовой ВМ'),
+        el('div',{class:'wb-actions'},[B('Снять экран',pveCapture,'btn primary',PL.busy||!PL.info.engine||chosen?.status!=='running'),key]),
+        el('div',{class:'wb-actions'},[
+          B('+ Шаг: ждать этот экран и нажать клавишу',()=>{PL.steps.push({image:PL.image,key:PL.key});plRender()},'btn',PL.busy||!PL.image||PL.steps.length>=4),
+          B('Сохранить как конечный экран',()=>{PL.final=PL.image;plRender()},'btn',PL.busy||!PL.image)
+        ])
+      ]),
+      box('4. Экспериментальный сценарий',[
+        el('p',{class:'sub',text:'Для каждого шага: os-autoinst ждёт совпадения экрана, только потом отправляет клавишу. До четырёх шагов. Список хранится только до перезагрузки страницы.'}),
+        ...PL.steps.map((st,i)=>el('div',{class:'pl-step'},[plImage(st.image,'Шаг '+(i+1)),el('div',{},[el('b',{text:(i+1)+'. Ждать экран → '+pveKeys[st.key]}),B('Удалить',()=>{PL.steps.splice(i,1);plRender()},'btn sm',PL.busy)])])),
+        el('p',{class:'sub',text:'Конечное состояние:'}),plImage(PL.final,'Конечный экран'),
+        el('div',{class:'wb-actions'},[B('Проверить на выбранной ВМ',pveReplay,'btn primary',PL.busy||!chosen||chosen.status!=='running'||!PL.steps.length||!PL.final),B('Очистить',()=>{PL.steps=[];PL.final=null;PL.image=null;PL.result=null;plRender()},'btn',PL.busy)])
+      ])
+    ]));
+    if(PL.result)root.appendChild(box('5. Результат os-autoinst',[
+      badge(PL.result.ok?'Успех подтверждён':'Проверка не пройдена',PL.result.ok?'good':'bad'),
+      el('p',{text:PL.result.message||''}),PL.result.diagnostic?el('p',{class:'sub',text:PL.result.diagnostic}):null,el('p',{class:'sub',text:'Код завершения: '+PL.result.exitCode+' · Модули: '+(PL.result.results||[]).join(', ')}),
+      PL.result.image?plImage(PL.result.image,'Последний кадр выполнения'):null
+    ]));
   }
   const box=(title,body,action=null,sub='')=>el('section',{class:'card wb-card'},[el('div',{class:'wb-head'},[el('div',{},[el('h2',{text:title}),sub?el('p',{class:'sub',text:sub}):null]),action]),el('div',{class:'wb-body'},body)]);
   function heading(root,title,desc,buttons=[]){root.appendChild(el('div',{class:'crumbs',text:[A.product,workspaceOf(A.ws)?.name,standOf(A.stand)?.name,A.vm?scopeNodes()[0]?.vm.name:null].filter(Boolean).join('  ›  ')}));
@@ -288,7 +362,7 @@
     const select=el('select',{},good.map(s=>el('option',{value:s.id,text:s.name}))),params=el('div',{});let jobs=[];
     function draw(){jobs=pairs.map(x=>({...x,sc:byId(good,select.value)}));params.innerHTML='';params.appendChild(paramFields(jobs))}
     select.onchange=draw;draw();
-    modal({title:'Запуск · '+pairs.length+' узл.',sub:'На каждом узле выполняется отдельный реальный запуск. При ошибке очередь остановится. Не закрывайте вкладку.',body:el('div',{},[field('Совместимый сценарий',select),params]),okText:'Запустить',onOk:()=>{const plan=takePlan(jobs,params);closeModal();runPlan(plan);return true}})
+    modal({title:'Запуск · '+pairs.length+' узл.',sub:'На каждом узле создаётся отдельный запуск. Гипервизор: '+S.data.hypervisor+'. При ошибке очередь остановится. Не закрывайте вкладку.',body:el('div',{},[field('Совместимый сценарий',select),params]),okText:'Запустить',onOk:()=>{const plan=takePlan(jobs,params);closeModal();runPlan(plan);return true}})
   }
   function paramFields(jobs){return el('div',{class:'job-params'},jobs.map((x,i)=>el('details',{open:jobs.length<=2},[el('summary',{text:x.stand.name+' · '+x.vm.name+' · '+x.sc.name}),...(x.sc.params||[]).map(p=>field(p.label||p.key,input({type:p.secret?'password':'text',autocomplete:'off',value:valueFor(p,x.vm),'data-job':i,'data-key':p.key})))])))}
   function takePlan(jobs,root){return jobs.map((x,i)=>{const values=Object.create(null);root.querySelectorAll('[data-job="'+i+'"]').forEach(n=>values[n.dataset.key]=n.value);return {...x,values}})}
@@ -309,10 +383,92 @@
   }
   function queuePanel(){const q=A.queue;return el('section',{class:'card queue-panel'},[el('div',{class:'wb-head'},[el('b',{text:'Очередь запусков · '+(STATUS_RU[q.status]||q.status)}),q.running?B('Остановить очередь',async()=>{q.stop=true;if(q.current)try{await api.post('runs/'+encodeURIComponent(q.current)+'/cancel',{})}catch(e){toast(e.message,'err')}},'btn sm danger'):B('Закрыть',()=>{A.queue=null;render()},'btn sm')]),el('div',{class:'wb-body'},q.items.map(i=>el('div',{class:'wb-event'},[dot(i.status),el('div',{},[el('b',{text:i.name}),el('small',{text:i.vm})]),i.runId?B(STATUS_RU[i.status]||i.status,()=>{S.runOpen=i.runId;go('history')},'btn sm'):badge(STATUS_RU[i.status]||i.status)]))),q.error?el('p',{class:'sub',text:q.error}):null])}
   function renderScenarios(root){const list=S.data.scenarios.filter(x=>productOf(x)===A.product);if(!list.some(x=>x.id===A.scenario))A.scenario=list[0]?.id||null;const sc=byId(list,A.scenario);
-    heading(root,'Сценарии','Библиотека и запись веб-настройки',[B('● Записать сценарий',()=>chooseRec(),'btn primary')]);
+    heading(root,'Сценарии','Конструктор установки ОС и запись веб-настройки',[B('+ Сценарий ОС',()=>openOsEditor(),'btn primary'),B('● Записать веб-сценарий',()=>chooseRec(),'btn')]);
     const left=box('Библиотека',list.length?list.map(s=>el('button',{class:'library-row '+(s.id===A.scenario?'active':''),onclick:()=>{A.scenario=s.id;render()}},[el('b',{text:s.name}),el('small',{text:scenarioRoles(s)+' · '+workspaceOf(s.workspaceId)?.name})])):[el('p',{class:'empty',text:'Нет сценариев для продукта'})]);
-    const detail=sc?el('div',{class:'wb-stack'},[box(sc.name,[el('p',{class:'sub',text:sc.description||''}),el('p',{},[badge(productOf(sc),'info'),badge(scenarioRoles(sc))]),el('div',{class:'wb-actions'},[B('Запустить на текущей цели',()=>applyMany(targets(),sc),'btn primary',!compatible(sc,targets())||!!A.queue?.running),B('Роли и описание',()=>editScenario(sc),'btn',!canEdit(sc.workspaceId)),B('Перезаписать',()=>chooseRec(sc),'btn',!canEdit(sc.workspaceId))])]),box('Этапы и шаги',(sc.stages||[]).map(st=>el('div',{class:'scenario-stage'},[el('h3',{text:st.name}),...(st.steps||[]).map((step,i)=>el('div',{class:'step-row'},[el('span',{class:'n',text:i+1}),el('span',{text:step.title}),el('span',{class:'tag',text:step.type}),step.param?el('span',{class:'val',text:'параметр: '+step.param}):null]))])))]):box('Сценарий',[el('p',{class:'empty',text:'Запишите первый сценарий.'})]);root.appendChild(el('div',{class:'wb-library'},[left,detail]))}
+    const detail=sc?el('div',{class:'wb-stack'},[box(sc.name,[el('p',{class:'sub',text:sc.description||''}),el('p',{},[badge(productOf(sc),'info'),badge(scenarioRoles(sc))]),el('div',{class:'wb-actions'},[B('Запустить на текущей цели',()=>applyMany(targets(),sc),'btn primary',!compatible(sc,targets())||!!A.queue?.running),B('Роли и описание',()=>editScenario(sc),'btn',!canEdit(sc.workspaceId)),isInfraScenario(sc)?B('Редактор шагов',()=>openOsEditor(sc),'btn',!canEdit(sc.workspaceId)):B('Перезаписать',()=>chooseRec(sc),'btn',!canEdit(sc.workspaceId))])]),box('Этапы и шаги',(sc.stages||[]).map(st=>el('div',{class:'scenario-stage'},[el('h3',{text:st.name}),...(st.steps||[]).map((step,i)=>el('div',{class:'step-row'},[el('span',{class:'n',text:i+1}),el('span',{text:step.title}),el('span',{class:'tag',text:step.type==='infra'?(opBy(step.operation)?.category||step.operation):step.type}),step.param?el('span',{class:'val',text:'параметр: '+step.param}):null]))])))]):box('Сценарий',[el('p',{class:'empty',text:'Создайте сценарий ОС или запишите веб-настройку.'})]);root.appendChild(el('div',{class:'wb-library'},[left,detail]))}
   function editScenario(sc){const n=input({value:sc.name}),roles=input({value:Array.isArray(sc.allowedRoles)?sc.allowedRoles.join(', '):'*'}),desc=input({value:sc.description||''});modal({title:'Настройка сценария',sub:'Допустимые роли через запятую; * — любая роль. Ограничения проверяются бэкендом.',body:el('div',{},[field('Имя',n),field('Допустимые роли',roles),field('Описание',desc)]),okText:'Сохранить',onOk:async()=>{const rs=roles.value.split(',').map(simpleName).filter(Boolean);if(!rs.length)throw Error('Укажите роль');await api.patch('scenarios/'+encodeURIComponent(sc.id),{name:requireText(n,'имя'),allowedRoles:[...new Set(rs)],description:desc.value});await refresh();toast('Сценарий обновлён')}})}
+  // Typed OS scenario editor: runtime operations are described by the backend catalog.
+  const infraCatalog=()=>Array.isArray(S.data?.infraOperations)?S.data.infraOperations:[];
+  const opBy=id=>infraCatalog().find(o=>o.id===id);
+  const isInfraScenario=sc=>(sc.stages||[]).length>0&&(sc.stages||[]).every(st=>(st.steps||[]).length>0&&(st.steps||[]).every(x=>x.type==='infra'));
+  const cloneJson=x=>JSON.parse(JSON.stringify(x));
+  const P=(key,label,example)=>({key,label,example,secret:false});
+  function osTemplate(){
+    const pair=scopeNodes()[0],stand=pair?.stand;
+    const params=[
+      P('pve_node','Узел Proxmox','pve'), P('storage','Хранилище','local-lvm'), P('bridge','Сетевой bridge','vmbr0'),
+      P('cpu','vCPU',String(pair?.vm.cpu||2)),P('ram_mb','RAM, МБ',String(pair?.vm.ram||4096)),P('disk_gb','Диск, ГБ',String(pair?.vm.disk||32)),
+      P('iso','ISO (storage:iso/file.iso)',stand?.iso?.includes(':iso/')?stand.iso:'local:iso/install.iso'),P('snapshot','Имя снапшота','os-installed'),P('check_port','TCP-порт проверки','22')
+    ];
+    const ref=param=>({param});
+    const step=(operation,args={})=>({type:'infra',operation,title:opBy(operation)?.title||operation,args});
+    const steps=[
+      step('create_vm',{node:ref('pve_node'),storage:ref('storage'),bridge:ref('bridge'),cpu:ref('cpu'),ram_mb:ref('ram_mb'),disk_gb:ref('disk_gb')}),
+      step('attach_iso',{iso:ref('iso')}),step('start_vm'),
+      step('wait_screen',{expected:'Экран начала установки',timeout_s:'120'}),step('send_key',{key:'Enter'}),
+      step('wait_screen',{expected:'Экран подтверждения установки',timeout_s:'120'}),step('send_key',{key:'Enter'}),
+      step('wait_install',{expected:'Установка завершена / перезагрузка',timeout_s:'1800'}),step('boot_disk'),
+      step('wait_login',{expected:'login:',timeout_s:'300'}),step('get_ip',{timeout_s:'180'}),
+      step('check_tcp',{port:ref('check_port'),timeout_s:'60'}),step('snapshot',{snapshot:ref('snapshot')})
+    ];
+    return {name:'Чистая установка ОС',description:'Установка с ISO, ожидание экранов консоли, DHCP и контрольная точка',allowedRoles:['*'],params,steps};
+  }
+  function openOsEditor(existing=null){
+    if(!infraCatalog().length){toast('Сервер не поддерживает новые инфраструктурные операции. Обновите бинарник.','err');return}
+    const available=S.data.workspaces.filter(w=>canEdit(w.id));
+    if(!available.length){toast('Нет окружений с правом редактирования','err');return}
+    if(existing&&!isInfraScenario(existing)){toast('В этом редакторе доступны сценарии, состоящие только из инфраструктурных шагов','err');return}
+    const d=existing?{
+      id:existing.id,workspaceId:existing.workspaceId,product:productOf(existing),name:existing.name,
+      description:existing.description||'',allowedRoles:cloneJson(existing.allowedRoles||['*']),params:cloneJson(existing.params||[]),
+      steps:cloneJson(existing.stages.flatMap(st=>st.steps)),
+    }:{...osTemplate(),workspaceId:A.ws&&canEdit(A.ws)?A.ws:available[0].id,product:A.product||'PAM'};
+    A.osDraft={...d,selected:0,saving:false};S.screen='os-editor';renderTop();render();window.scrollTo({top:0});
+  }
+  function renderOsEditor(root){
+    const d=A.osDraft;if(!d){S.screen='scenarios';render();return}
+    heading(root,d.id?'Редактирование сценария ОС':'Новый сценарий ОС','Конструктор шагов · сохраняется через API в SQLite',[
+      B('Назад к сценариям',()=>{if(confirm('Выйти из редактора? Несохранённые изменения пропадут.')){A.osDraft=null;go('scenarios')}}),
+      B(d.saving?'Сохранение…':'Сохранить сценарий',saveOsDraft,'btn primary',d.saving)
+    ]);
+    root.appendChild(el('div',{class:'os-warning'},[el('b',{text:'Режим гипервизора: '+(S.data.hypervisor==='simulation'?'СИМУЛЯЦИЯ':S.data.hypervisor)}),el('span',{text:' Операции консоли и проверка экрана пока эмулируются. Реальные ВМ/ISO не изменяются.'})]));
+    function live(label,value,change,attrs={}){const i=input({...attrs,value});i.oninput=()=>change(i.value);return field(label,i)}
+    const ws=el('select',{disabled:!!d.id},S.data.workspaces.filter(w=>canEdit(w.id)).map(w=>el('option',{value:w.id,text:w.name})));ws.value=d.workspaceId;ws.onchange=()=>{d.workspaceId=ws.value};
+    const settings=box('Настройки',el('div',{class:'os-settings-grid'},[live('Название',d.name,v=>d.name=v),field('Окружение',ws),live('Продукт',d.product,v=>d.product=v,{disabled:!!d.id}),live('Роли (* — любая)',d.allowedRoles.join(', '),v=>d.allowedRoles=v.split(',').map(simpleName).filter(Boolean)),live('Описание',d.description,v=>d.description=v)]));
+    const paramRows=el('div',{class:'os-param-list'});
+    for(const p of d.params){const name=input({value:p.key,disabled:true}),label=input({value:p.label}),value=input({value:p.example});label.oninput=()=>p.label=label.value;value.oninput=()=>p.example=value.value;paramRows.appendChild(el('div',{class:'os-param-row'},[name,label,value,B('×',()=>{if(d.steps.some(st=>Object.values(st.args||{}).some(v=>v&&typeof v==='object'&&v.param===p.key)))return toast('Параметр используется в шагах','err');d.params=d.params.filter(x=>x!==p);render()},'btn sm')]))}
+    const parameterBox=box('Параметры запуска',[el('p',{class:'sub',text:'Значения по умолчанию. При запуске каждого узла их можно изменить.'}),paramRows,B('+ Параметр',()=>{const key=input({placeholder:'например, extra_timeout'}),label=input({placeholder:'Название'}),example=input({placeholder:'Значение по умолчанию'});modal({title:'Новый параметр',body:el('div',{},[field('Ключ',key),field('Подпись',label),field('Значение',example)]),okText:'Добавить',onOk:()=>{const k=requireText(key,'ключ');if(!/^[A-Za-z0-9_-]{1,64}$/.test(k)||d.params.some(p=>p.key===k))throw Error('Ключ должен быть уникальным');d.params.push(P(k,requireText(label,'название'),example.value));render()}})},'btn sm')]);
+    const catalog=el('select',{});for(const category of [...new Set(infraCatalog().map(x=>x.category))])catalog.appendChild(el('optgroup',{label:category},infraCatalog().filter(x=>x.category===category).map(o=>el('option',{value:o.id,text:o.title}))));
+    function addStep(){if(d.steps.length>=64)return toast('Максимум 64 шага','err');const o=opBy(catalog.value);if(!o)return;d.steps.push({type:'infra',operation:o.id,title:o.title,args:Object.fromEntries(o.args.map(a=>[a.key,a.default]))});d.selected=d.steps.length-1;render()}
+    function shiftStep(i,j){if(j<0||j>=d.steps.length)return;[d.steps[i],d.steps[j]]=[d.steps[j],d.steps[i]];d.selected=j;render()}
+    const stepList=el('div',{class:'os-step-list'},d.steps.map((st,i)=>el('div',{class:'os-step-row '+(i===d.selected?'active':'')},[B(String(i+1).padStart(2,'0')+'  '+st.title,()=>{d.selected=i;render()},'os-step-title'),badge(opBy(st.operation)?.category||'Неизвестно'),B('↑',()=>shiftStep(i,i-1),'btn sm',i===0),B('↓',()=>shiftStep(i,i+1),'btn sm',i===d.steps.length-1),B('×',()=>{d.steps.splice(i,1);d.selected=Math.min(i,d.steps.length-1);render()},'btn sm danger')])));
+    const chosen=d.steps[d.selected],oper=chosen&&opBy(chosen.operation);const argFields=[];
+    if(chosen&&oper)for(const a of oper.args){
+      const curr=chosen.args[a.key],fromParam=curr&&typeof curr==='object';
+      const source=el('select',{},[el('option',{value:'literal',text:'Значение в шаге'}),...d.params.map(p=>el('option',{value:p.key,text:'Параметр: '+p.label}))]);
+      source.value=fromParam?curr.param:'literal';
+      const control=a.kind==='key'?el('select',{},(a.options||[]).map(k=>el('option',{value:k,text:k}))):input({placeholder:a.default});
+      control.value=fromParam?(d.params.find(p=>p.key===curr.param)?.example||''):(curr??a.default);control.disabled=!!fromParam;
+      control.oninput=()=>{if(source.value==='literal')chosen.args[a.key]=control.value};
+      source.onchange=()=>{chosen.args[a.key]=source.value==='literal'?a.default:{param:source.value};render()};
+      argFields.push(el('div',{class:'os-arg'},[el('b',{text:a.label}),source,control]));
+    }
+    const stepDetail=chosen&&oper?box('Шаг '+(d.selected+1)+' · '+oper.category,[live('Название шага',chosen.title,v=>chosen.title=v),el('p',{class:'sub',text:'Операция: '+oper.title}),...argFields,el('p',{class:'sub',text:'Параметр подставляется при запуске. Консольные действия в текущей версии отличаются от реального CDP-рекордера: они эмулируются.'})]):box('Настройки шага',[el('p',{class:'empty',text:'Выберите шаг слева или добавьте новый.'})]);
+    const stepBox=box('Последовательность · '+d.steps.length+' шагов',[stepList,el('div',{class:'os-add'},[catalog,B('+ Добавить',addStep,'btn primary')]),B('Восстановить шаблон с двумя Enter',()=>{if(confirm('Заменить текущие шаги и параметры шаблоном?')){const t=osTemplate();d.params=t.params;d.steps=t.steps;d.selected=0;render()}},'btn sm')]);
+    root.appendChild(el('div',{class:'os-context'},settings));root.appendChild(el('div',{class:'os-editor-grid'},[stepBox,el('div',{class:'wb-stack'},[stepDetail,parameterBox])]));
+  }
+  async function saveOsDraft(){
+    const d=A.osDraft;if(!d||d.saving)return;const roles=[...new Set(d.allowedRoles.map(simpleName).filter(Boolean))];
+    if(!d.name.trim()||!d.product.trim()||!d.workspaceId||!roles.length||!d.steps.length)return toast('Заполните название, продукт, окружение, роли и шаги','err');
+    if(d.params.some(p=>!p.key||!p.label.trim())||d.steps.some(s=>!s.title.trim()))return toast('Заполните подписи параметров и шагов','err');
+    d.saving=true;render();
+    try{
+      const payload={name:d.name.trim(),description:d.description,allowedRoles:roles,params:d.params.map(p=>({...p,secret:false})),stages:[{id:'st_os_install',type:'os',name:'Установка ОС',steps:cloneJson(d.steps)}]};
+      const saved=d.id?await api.patch('scenarios/'+encodeURIComponent(d.id),payload):await api.post('scenarios',{...payload,workspaceId:d.workspaceId,product:d.product.trim()});
+      A.osDraft=null;A.scenario=saved.id;if(A.product!==productOf(saved)||A.ws!==saved.workspaceId){A.stand=null;A.vm=null;A.checked.clear()}A.product=productOf(saved);A.ws=saved.workspaceId;S.screen='scenarios';await refresh();toast('Сценарий ОС сохранён. Гипервизор пока симулируется.');
+    }catch(e){d.saving=false;render();toast(e.message,'err')}
+  }
+
   function pipelineJobs(p,s){const jobs=[];for(const step of p.steps||[]){const sc=byId(S.data.scenarios,step.scenarioId);if(!sc)return {error:'Сценарий удалён или недоступен',jobs:[]};const ns=nodePairs([s]).filter(x=>step.role==='*'||x.vm.role===step.role);if(!compatible(sc,ns))return {error:'Несовместимый этап: '+sc.name+' ('+step.role+')',jobs:[]};jobs.push(...ns.map(x=>({...x,sc})))}return {jobs}}
   function renderPipeline(root){
     const all=S.data.pipelines||[],allowed=all.filter(p=>!A.ws||p.workspaceId===A.ws);if(!allowed.some(p=>p.id===A.pipeline))A.pipeline=allowed[0]?.id||null;const p=byId(allowed,A.pipeline);
@@ -323,7 +479,7 @@
     const left=box('Конвейер',[field('Выбор',sel),field('Целевая группа',target),...(p?.steps||[]).map((st,i)=>el('div',{class:'pipeline-row'},[el('span',{class:'stepnum',text:i+1}),el('div',{},[el('b',{text:byId(S.data.scenarios,st.scenarioId)?.name||'Сценарий недоступен'}),el('small',{text:'Роль: '+st.role})])])),plan.error?el('p',{class:'notice',text:plan.error}):el('p',{class:'sub',text:plan.jobs.length+' отдельных запусков'}),el('div',{class:'wb-actions'},[B('▶ Запустить конвейер',()=>launchPipeline(plan.jobs),'btn primary',!!plan.error||!plan.jobs.length||!!A.queue?.running),B('Редактировать',()=>pipelineEditor(p),'btn',!p||!canEdit(p.workspaceId)),B('Удалить',()=>{modal({title:'Удалить конвейер?',sub:p.name,okText:'Удалить',onOk:async()=>{await api.del('pipelines/'+encodeURIComponent(p.id));A.pipeline=null;await refresh()}})},'btn danger',!p||!canEdit(p.workspaceId))])]);
     root.appendChild(el('div',{class:'wb-grid'},[left,box('Целевые узлы',stand?(stand.vms||[]).map(v=>el('div',{class:'wb-event'},[el('span',{text:'▤'}),el('div',{},[el('b',{text:v.name}),el('small',{text:v.role})]),vmBadge(v)])):[el('p',{class:'empty',text:'Нет группы'})])]))
   }
-  function launchPipeline(jobs){const body=paramFields(jobs);modal({title:'Запустить конвейер',sub:'Каждый этап — реальный запуск на узле. Очередь прекращается на первой ошибке. Не закрывайте вкладку.',body,okText:'Запустить',onOk:()=>{const plan=takePlan(jobs,body);closeModal();runPlan(plan);return true}})}
+  function launchPipeline(jobs){const body=paramFields(jobs);modal({title:'Запустить конвейер',sub:'Каждый этап — отдельное выполнение на узле. Гипервизор: '+S.data.hypervisor+'. Очередь прекращается на первой ошибке. Не закрывайте вкладку.',body,okText:'Запустить',onOk:()=>{const plan=takePlan(jobs,body);closeModal();runPlan(plan);return true}})}
   function pipelineEditor(p){const ws=el('select',{},S.data.workspaces.filter(w=>canEdit(w.id)).map(w=>el('option',{value:w.id,text:w.name})));ws.value=p?.workspaceId||A.ws||ws.value;ws.disabled=!!p;const name=input({value:p?.name||'',placeholder:'Проверка релиза'}),rows=el('div',{class:'node-add-list'});
     function add(st={}){const scs=S.data.scenarios.filter(x=>x.workspaceId===ws.value),sel=el('select',{},scs.map(x=>el('option',{value:x.id,text:x.name}))),r=input({value:st.role||'*',placeholder:'Роль или *'});if(st.scenarioId)sel.value=st.scenarioId;const row=el('div',{class:'pipe-add-row'},[sel,r]);row.appendChild(B('↑',()=>{if(row.previousElementSibling)rows.insertBefore(row,row.previousElementSibling)},'btn sm'));row.appendChild(B('↓',()=>{if(row.nextElementSibling)rows.insertBefore(row.nextElementSibling,row)},'btn sm'));row.appendChild(B('×',()=>row.remove(),'btn sm'));rows.appendChild(row)}
     ws.onchange=()=>{rows.innerHTML='';add()};(p?.steps?.length?p.steps:[{}]).forEach(add);

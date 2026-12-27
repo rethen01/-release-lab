@@ -1,0 +1,6 @@
+{
+  "url": "https://pve.example.local:8006",
+  "ca": "/home/rethen/.config/release-lab/pve-root-ca.pem",
+  "token": "releaselab@pve!lab=REPLACE_LOCALLY",
+  "vmids": [111, 112]
+}

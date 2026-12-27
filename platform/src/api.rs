@@ -138,6 +138,12 @@ pub(crate) fn validate_scenario(sc: &Value) -> Result<(), String> {
             return Err("этап должен содержать id, name и type".into());
         }
         let steps = stage["steps"].as_array().filter(|x| !x.is_empty()).ok_or("нужен хотя бы один шаг этапа")?;
+        if steps.iter().all(|s| s["type"] == "infra") {
+            if steps.len() > 64 { return Err("слишком много инфраструктурных шагов".into()); }
+            for step in steps { crate::osinstall::validate_step(step, params)?; }
+            continue;
+        }
+        if steps.iter().any(|s| s["type"] == "infra") { return Err("инфраструктурные и веб-шаги разделите по этапам".into()); }
         let hv = steps.iter().all(|s| s["type"] == "hv" && s["title"].is_string());
         if hv { continue; }
         let typed: Vec<engine::Step> = serde_json::from_value(stage["steps"].clone())
@@ -322,7 +328,7 @@ pub async fn bootstrap(State(st): State<AppState>, Extension(sess): Extension<Se
     ok(json!({
         "workspaces": workspaces, "stands": stands, "scenarios": scenarios,
         "runs": safe_runs, "integrations": integrations, "logs": logs,
-        "hypervisor": driver::MODE, "running": running
+        "hypervisor": driver::MODE, "running": running, "infraOperations": crate::osinstall::catalog()
     }))
 }
 

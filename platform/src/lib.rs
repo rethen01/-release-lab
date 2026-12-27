@@ -4,6 +4,8 @@
 pub mod api;
 pub mod auth;
 pub mod driver;
+pub mod osinstall;
+pub mod pvelab;
 pub mod recorder;
 pub mod runengine;
 pub mod seed;
@@ -46,6 +48,8 @@ pub fn build_router(st: AppState) -> Router {
     Router::new()
         .route("/healthz", get(api::healthz))
         .route("/api/bootstrap", get(api::bootstrap))
+        .route("/api/pve-lab/inventory", get(pvelab::inventory))
+        .route("/api/pve-lab/experiment", post(pvelab::experiment).layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)))
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/logout", post(api::logout))
         .route("/api/auth/me", get(api::me))
