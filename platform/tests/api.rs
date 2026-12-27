@@ -358,3 +358,74 @@ async fn os_install_builder_contract() {
     assert_eq!(finished["status"],"error");
     assert_eq!(finished["stages"][0]["steps"][1]["status"],"skipped");
 }
+
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pve_settings_are_private() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let app = start_app().await;
+    let path = "/api/pve-lab/config";
+    let blank=app.get(path).await;
+    assert_eq!(blank["configured"],false);
+    assert_eq!(app.client.get(format!("{}/api/pve-lab/inventory", app.base)).send().await.unwrap().status(),StatusCode::BAD_REQUEST);
+    let params=json!({"url":"https://localhost:8006","tokenId":"rl@pve!lab","tokenSecret":"only-owner-secret","vmids":[400],"tlsMode":"system"});
+    let anon=Client::new();
+    assert_eq!(anon.get(format!("{}{path}",app.base)).send().await.unwrap().status(),StatusCode::UNAUTHORIZED);
+    assert_eq!(app.client.post(format!("{}{path}",app.base)).json(&params).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    let saved=app.post_ok(path,params.clone()).await;
+    assert_eq!(saved["configured"],true);
+    assert_eq!(saved["tokenId"],"rl@pve!lab");
+    assert!(!saved.to_string().contains("only-owner-secret"));
+    assert_eq!(app.get(path).await,saved);
+    let editor=Client::builder().cookie_store(true).build().unwrap();
+    let login:Value=editor.post(format!("{}/api/auth/login",app.base)).json(&json!({"name":"a.petrov","password":"petrov-lab-24"})).send().await.unwrap().json().await.unwrap();
+    let csrf=login["csrf"].as_str().unwrap();
+    let private:Value=editor.get(format!("{}{path}",app.base)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(private["configured"],false);
+    let mut other=params.clone();other["tokenId"]=json!("editor@pve!lab");other["tokenSecret"]=json!("editor-secret");other["vmids"]=json!([401]);
+    let r=editor.post(format!("{}{path}",app.base)).header("x-csrf-token",csrf).json(&other).send().await.unwrap();
+    assert!(r.status().is_success());
+    let view:Value=r.json().await.unwrap();assert!(!view.to_string().contains("editor-secret"));
+    assert_eq!(view["vmids"],json!([401]));
+    assert_eq!(app.get(path).await,saved);
+    // A formerly authorized editor who is reduced to viewer cannot read or use the private connection.
+    let r=app.patch("/api/workspaces/ws_acc",json!({"members":[{"name":"ivk","role":"owner"},{"name":"a.petrov","role":"viewer"},{"name":"m.sidorova","role":"editor"}]})).await;
+    assert!(r.status().is_success());
+    for ep in [path,"/api/pve-lab/inventory"] {
+        assert_eq!(editor.get(format!("{}{ep}",app.base)).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    }
+    assert_eq!(editor.post(format!("{}{path}",app.base)).header("x-csrf-token",csrf).json(&other).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+    assert_eq!(editor.post(format!("{}/api/pve-lab/experiment",app.base)).header("x-csrf-token",csrf).json(&json!({"action":"capture","vmid":401})).send().await.unwrap().status(),StatusCode::FORBIDDEN);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pve_settings_real_https_contract() {
+    use std::{io::{BufRead, BufReader}, process::{Command, Stdio}};
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Test only against a fresh loopback HTTPS fixture, never a user's hypervisor.
+    let mut fixture=Command::new("/usr/bin/python3")
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/test_pve_connection.py"))
+        .arg("--serve").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line=String::new();
+    let mut stdout=BufReader::new(fixture.stdout.take().unwrap());
+    assert!(stdout.read_line(&mut line).unwrap()>0,"HTTPS fixture failed");
+    let values:Value=serde_json::from_str(&line).unwrap();
+    let app=start_app().await;
+    let settings=json!({"url":values["url"],"tokenId":"test@pve!api","tokenSecret":"fixture-secret",
+        "vmids":[400,401],"tlsMode":"custom","caPem":values["ca"]});
+    let result=app.post_ok("/api/pve-lab/config",settings).await;
+    assert!(!result.to_string().contains("fixture-secret"));
+    assert_eq!(result["hasCa"],true);
+    let list=app.get("/api/pve-lab/inventory").await;
+    assert_eq!(list["version"],"fixture-9");
+    assert_eq!(list["connected"],true);
+    assert_eq!(list["tlsVerified"],true);
+    assert_eq!(list["vms"].as_array().unwrap().len(),1);
+    assert_eq!(list["vms"][0]["vmid"],400);
+    assert_eq!(list["missingVmids"],json!([401]));
+    assert!(!list.to_string().contains("fixture-secret"));
+    drop(fixture.stdin.take());
+    assert!(fixture.wait().unwrap().success());
+}

@@ -53,7 +53,25 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 class PVE:
     def __init__(self, c):
         self.c = c
-        self.ctx = ssl.create_default_context(cafile=c.get("ca") or None)
+        mode = c.get("tls_mode", "custom" if c.get("ca") else "system")
+        if mode not in ("system", "custom", "insecure"):
+            raise LabError("Неизвестный режим TLS")
+        try:
+            if mode == "insecure":
+                # Explicit per-connection exception, not the system trust store.
+                self.ctx = ssl._create_unverified_context()
+            elif mode == "custom":
+                if c.get("ca_pem"):
+                    self.ctx = ssl.create_default_context(cadata=c["ca_pem"])
+                elif c.get("ca"):
+                    # Legacy CLI configurations only; web settings never accept paths.
+                    self.ctx = ssl.create_default_context(cafile=c["ca"])
+                else:
+                    raise LabError("Для выбранного режима нужен публичный CA-сертификат")
+            else:
+                self.ctx = ssl.create_default_context()
+        except (ssl.SSLError, ValueError, OSError):
+            raise LabError("Не удалось загрузить публичный CA-сертификат Proxmox") from None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(), urllib.request.HTTPSHandler(context=self.ctx))
         self.headers = {}
         if c.get("token"):
@@ -72,15 +90,19 @@ class PVE:
                 return json.loads(raw)["data"]
         except urllib.error.HTTPError as e:
             raise LabError(f"Proxmox HTTP {e.code}: проверьте ACL/учётные данные") from None
-        except (urllib.error.URLError, TimeoutError, ssl.SSLError):
-            raise LabError("Нет защищённого соединения с Proxmox: проверьте адрес, сеть и CA") from None
+        except (urllib.error.URLError, TimeoutError, ssl.SSLError) as e:
+            if isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError):
+                raise LabError("Не удалось проверить TLS-сертификат Proxmox. Проверьте имя хоста и CA; при собственном CA выберите соответствующий режим.") from None
+            raise LabError("Нет соединения с Proxmox: проверьте адрес, сеть и CA") from None
 
     def inventory(self):
         rows = self.request("GET", "/cluster/resources?type=vm")
         result = []
         for v in rows:
-            if v.get("type") == "qemu" and v.get("vmid") in self.c["vmids"] and not v.get("template") and re.fullmatch(r"[a-zA-Z0-9_-]+", v.get("node", "")):
-                result.append({k:v.get(k) for k in ("vmid","node","name","status","maxcpu","maxmem")})
+            raw_id = v.get("vmid")
+            vmid = int(raw_id) if isinstance(raw_id, str) and raw_id.isascii() and raw_id.isdigit() else raw_id
+            if type(vmid) is int and v.get("type") == "qemu" and vmid in self.c["vmids"] and v.get("template") in (None, False, 0, "0") and re.fullmatch(r"[a-zA-Z0-9_-]+", v.get("node", "")):
+                result.append({**{k:v.get(k) for k in ("node","name","status","maxcpu","maxmem")}, "vmid":vmid})
         return result
 
     def vm_path(self, vmid, requires_running=True):
@@ -101,7 +123,7 @@ class PVE:
         url = "wss:" + self.c["url"][6:] + "/api2/json" + path + "/vncwebsocket?" + query
         headers = [f"{k}: {v}" for k,v in self.headers.items() if k != "CSRFPreventionToken"]
         try:
-            ws = websocket.create_connection(url, timeout=8, header=headers, subprotocols=["binary"], sslopt={"context":self.ctx}, http_no_proxy=["*"])
+            ws = websocket.create_connection(url, timeout=8, header=headers, subprotocols=["binary"], sslopt={"context":self.ctx,"cert_reqs":self.ctx.verify_mode,"check_hostname":self.ctx.check_hostname}, http_no_proxy=["*"])
         except Exception:
             raise LabError("VNC WebSocket не подключился. Проверьте VM.Console, сертификат и поддержку токена вашей версией PVE; при необходимости используйте отдельную учётку с ticket") from None
         return ws, ticket.get("password") or ticket["ticket"]
@@ -141,11 +163,32 @@ class Bridge:
         self.thread.start()
     def serve(self):
         try:
+            # WSL can probe new loopback listeners (e.g. HTTP), before isotovideo connects.
+            # Never forward a non-RFB probe to the authenticated Proxmox websocket.
+            greeting = self.ws.recv()
+            if not isinstance(greeting, bytes) or not re.fullmatch(rb"RFB [0-9]{3}\.[0-9]{3}\n", greeting):
+                return
             while not self.stop.is_set():
-                try: self.conn,_=self.listener.accept(); break
+                try: conn, _ = self.listener.accept()
                 except TimeoutError: continue
+                try:
+                    conn.settimeout(3)
+                    conn.sendall(greeting)
+                    response = b""
+                    while len(response) < 12:
+                        part = conn.recv(12-len(response))
+                        if not part: break
+                        response += part
+                    if not re.fullmatch(rb"RFB [0-9]{3}\.[0-9]{3}\n", response):
+                        conn.close()
+                        continue
+                    self.conn = conn
+                    self.ws.send_binary(response)
+                    self.conn.settimeout(1)
+                    break
+                except OSError:
+                    conn.close()
             if self.conn is None: return
-            self.conn.settimeout(1)
             def inbound():
                 try:
                     while not self.stop.is_set():
@@ -156,7 +199,10 @@ class Bridge:
                         if not isinstance(data,bytes) or not data: break
                         self.conn.sendall(data)
                 except OSError: pass
-                finally: self.stop.set()
+                finally:
+                    self.stop.set()
+                    try: self.conn.shutdown(socket.SHUT_RDWR)
+                    except OSError: pass
             t=threading.Thread(target=inbound,daemon=True); t.start()
             while not self.stop.is_set():
                 try: chunk=self.conn.recv(65536)
@@ -176,9 +222,36 @@ class Bridge:
         except Exception: pass
         self.thread.join(2)
 
+def dependency_diagnostic(output):
+    # Expose only constrained module names, never log lines / ticket / environment.
+    modules = re.findall(r"Can't locate ([A-Za-z0-9_/]{1,120})\.pm in @INC", output)
+    if modules:
+        return "Не хватает Perl-модуля os-autoinst: " + modules[0].replace("/", "::") + ". Проверьте зависимости в PVE-LAB.md."
+    return "Не удалось запустить os-autoinst. Проверьте isotovideo --version и зависимости."
+
+
+def engine_status():
+    engine = shutil.which("isotovideo")
+    if not engine:
+        return None, "Установите os-autoinst (isotovideo), python3-websocket и python3-pil."
+    try:
+        check = subprocess.run([engine, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=7)
+        if check.returncode:
+            return None, dependency_diagnostic(check.stdout.decode(errors="replace"))
+        # Ubuntu's os-autoinst can omit modules required only by generalhw.
+        perl_root = pathlib.Path("/usr/lib/os-autoinst")
+        if (perl_root / "backend/generalhw.pm").is_file():
+            check = subprocess.run(["perl", "-I"+str(perl_root), "-Mbackend::generalhw", "-Mconsoles::vnc_base", "-e", "1"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=7)
+            if check.returncode:
+                return None, dependency_diagnostic(check.stdout.decode(errors="replace"))
+        return engine, ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None, "Не удалось проверить запуск os-autoinst за отведённое время."
+
+
 def run_engine(pve, req):
-    engine=shutil.which("isotovideo")
-    if not engine: raise LabError("Установите пакет os-autoinst (isotovideo)")
+    engine, problem = engine_status()
+    if not engine: raise LabError(problem)
     vmid=req.get("vmid")
     action=req.get("action")
     if action not in ("capture","replay"): raise LabError("Неизвестный режим")
@@ -211,7 +284,7 @@ def run_engine(pve, req):
             vars={"BACKEND":"generalhw","DISTRI":"releaselab","NAME":"experiment",
                   "CASEDIR":str(case),"PRODUCTDIR":str(case),"NEEDLES_DIR":str(needles),
                   "WORKER_HOSTNAME":"127.0.0.1","GENERAL_HW_VNC_IP":"127.0.0.1",
-                  "GENERAL_HW_VNC_PORT":bridge.port,"GENERAL_HW_VNC_PASSWORD":password,"GENERAL_HW_NO_SERIAL":1,
+                  "GENERAL_HW_VNC_PORT":bridge.port,"GENERAL_HW_VNC_PASSWORD":password,"GENERAL_HW_NO_SERIAL":1,"VNC_TIMEOUT_LOCAL":12,
                   "GENERAL_HW_CMD_DIR":str(hooks),"GENERAL_HW_POWERON_CMD":"noop","GENERAL_HW_POWEROFF_CMD":"noop"}
             (root/"vars.json").write_text(json.dumps(vars))
             # generalhw requires power hooks; these explicit no-op hooks never change VM power state.
@@ -244,7 +317,8 @@ def run_engine(pve, req):
                     f.seek(max(0,(root/"engine.log").stat().st_size-65536))
                     tail=f.read().decode(errors="replace")
                 missing=re.findall(r"Need (?:test )?variable ['\"]?([A-Z_]{3,64})",tail)
-                if missing: diagnostic="Движок требует переменную: "+", ".join(sorted(set(missing)))
+                if re.search(r"Can't locate [A-Za-z0-9_/]+\.pm in @INC", tail): diagnostic=dependency_diagnostic(tail)
+                elif missing: diagnostic="Движок требует переменную: "+", ".join(sorted(set(missing)))
                 elif "assert_screen" in tail and ("timed out" in tail.lower() or "timeout" in tail.lower()): diagnostic="Не найден ожидаемый контрольный экран"
                 elif re.search(r"vnc.{0,80}(error|fail|timeout|refused)",tail,re.I): diagnostic="Ошибка VNC в os-autoinst"
                 else: diagnostic="Ошибка выполнения модуля; требуется проверка версии os-autoinst"
@@ -256,8 +330,19 @@ def main(req):
     c=config()
     p=PVE(c)
     if req.get("action")=="inventory":
+        engine, problem = engine_status()
         version=p.request("GET","/version")
-        return {"mode":"real","connected":True,"version":version.get("version",""),"url":c["url"],"engine":bool(shutil.which("isotovideo")),"vms":p.inventory()}
+        vms = p.inventory()
+        missing = [vmid for vmid in c.get("vmids", []) if vmid not in {v["vmid"] for v in vms}]
+        diagnostic = ""
+        if missing:
+            diagnostic = ("Proxmox отвечает, но разрешённые VMID " + ", ".join(map(str, missing))
+                          + " не видны среди доступных QEMU ВМ. Проверьте, что ВМ существует, не является шаблоном, "
+                          + "и роль с VM.Audit и VM.Console назначена пользователю и привилегированному токену "
+                          + "на пути /vms/<VMID>. Остановленная ВМ также должна быть видна.")
+        return {"mode":"real","connected":True,"version":version.get("version",""),"url":c["url"],
+                "tlsVerified":c.get("tls_mode") != "insecure", "engine":bool(engine), "engineDiagnostic":problem,
+                "vms":vms,"missingVmids":missing,"diagnostic":diagnostic}
     return run_engine(p,req)
 
 if __name__=="__main__":

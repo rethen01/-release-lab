@@ -5,3 +5,6 @@ data/
 *.db-shm
 *.db-wal
 *.tmp
+
+*.pve-lab/
+__pycache__/

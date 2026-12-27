@@ -69,7 +69,7 @@
     if (first) setTimeout(() => first.focus(), 30);
     return box;
   }
-  function closeModal() { $('#modal').classList.add('hidden'); modalOk = null; }
+  function closeModal() { const secret=$('#mBody input[data-pve-secret]');if(secret)secret.value='';$('#modal').classList.add('hidden'); modalOk = null; }
   $('#mCancel').addEventListener('click', closeModal);
   $('#modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
   $('#mOk').addEventListener('click', async () => {
@@ -104,7 +104,7 @@
     async function doLogin() {
       try {
         const r = await api.post('auth/login', { name: name.value.trim(), password: pass.value });
-        S.csrf = r.csrf; S.user = r;
+        if(S.user&&S.user.name!==r.name){location.reload();return;} S.csrf = r.csrf; S.user = r;
         box.classList.add('hidden');
         await refresh();
         connect();
@@ -238,17 +238,60 @@
     if(A.queue?.running||A.queue?.status)root.appendChild(queuePanel());
   }
   // Experiment state stays in memory; no changes to the scenario DB.
-  const PL={info:null,vmid:null,busy:false,error:'',image:null,steps:[],final:null,result:null,key:'ret'};
+  const PL={settings:null,loaded:false,info:null,vmid:null,busy:false,error:'',image:null,steps:[],final:null,result:null,key:'ret'};
   const pveKeys={ret:'Enter',up:'↑',down:'↓',left:'←',right:'→',tab:'Tab',esc:'Escape',spc:'Space'};
   function plRender(){if(S.screen==='pve-lab')render();}
   async function plCall(fn){
     if(PL.busy)return;PL.busy=true;PL.error='';plRender();
     try{await fn()}catch(e){PL.error=e.message;}finally{PL.busy=false;plRender();}
   }
-  function pveInventory(){return plCall(async()=>{
-    PL.info=await api.get('pve-lab/inventory');
-    if(!PL.info.vms.some(v=>v.vmid===PL.vmid))PL.vmid=PL.info.vms[0]?.vmid??null;
+  function pveLoad(){return plCall(async()=>{
+    PL.settings=await api.get('pve-lab/config');
   })}
+  function pveInventory(){return plCall(async()=>{
+    PL.info=null;
+    PL.info=await api.get('pve-lab/inventory');
+    if(!PL.info.vms.some(v=>v.vmid===PL.vmid)){
+      PL.vmid=PL.info.vms[0]?.vmid??null;
+      PL.image=null;PL.steps=[];PL.final=null;PL.result=null;
+    }
+  })}
+  function pveConfigModal(){
+    const saved=PL.settings||{};
+    const url=input({value:saved.url||'',placeholder:'https://pve:8006',autocomplete:'off'});
+    const tokenId=input({value:saved.tokenId||'',placeholder:'user@pve!lab',autocomplete:'off'});
+    const secret=input({type:'password','data-pve-secret':'1',autocomplete:'new-password',
+      placeholder:saved.configured?'Оставить прежний секрет':'Секрет API-токена'});
+    const vmids=input({value:(saved.vmids||[]).join(', '),placeholder:'400, 401',autocomplete:'off'});
+    const tls=el('select',{},[
+      el('option',{value:'system',text:'Проверять — системные CA'}),
+      el('option',{value:'custom',text:'Проверять — свой CA в PEM'}),
+      el('option',{value:'insecure',text:'Не проверять — только изолированный homelab'})
+    ]);tls.value=saved.tlsMode||'system';
+    const pem=el('textarea',{rows:5,placeholder:saved.hasCa?'CA уже сохранён; оставьте пустым для сохранения прежнего':'-----BEGIN CERTIFICATE-----',autocomplete:'off'});
+    const caField=field('Публичный CA (PEM)',pem);
+    const risk=input({type:'checkbox'});
+    const riskBox=el('label',{class:'pl-risk'},[risk,' Понимаю риск: токен может быть перехвачен при подмене Proxmox. Только для выделенной тестовой сети.']);
+    function updateTls(){caField.hidden=tls.value!=='custom';riskBox.hidden=tls.value!=='insecure';risk.checked=false;}
+    tls.onchange=updateTls; updateTls();
+    const secure=location.protocol==='https:'||['localhost','127.0.0.1','[::1]'].includes(location.hostname);
+    modal({title:'Настройки Proxmox',sub:'Личное подключение; токен не показывается после сохранения.',
+      body:el('div',{},[
+        !secure?el('p',{class:'pl-error',text:'Release Lab открыт по HTTP: секрет передаётся серверу без шифрования. Используйте HTTPS или SSH-туннель в доверенной лаборатории.'}):null,
+        field('HTTPS URL и порт',url),field('Token ID',tokenId),field('Секрет API-токена',secret),
+        field('Разрешённые тестовые VMID (через запятую)',vmids),field('Проверка TLS',tls),caField,riskBox,
+        el('p',{class:'sub',text:'Только пустые, отдельно выделенные тестовые ВМ. Права Proxmox ограничьте VM.Audit и VM.Console на конкретные VMID.'})
+      ]),okText:'Сохранить и проверить',onOk:async()=>{
+        const ids=vmids.value.trim().split(/[\s,;]+/).filter(Boolean);
+        if(!ids.length||ids.some(x=>!/^\d+$/.test(x)))throw Error('Укажите VMID через запятую');
+        if(tls.value==='insecure'&&!risk.checked)throw Error('Подтвердите риск отключения проверки TLS');
+        const result=await api.post('pve-lab/config',{url:url.value.trim(),tokenId:tokenId.value.trim(),
+          tokenSecret:secret.value,vmids:ids.map(Number),tlsMode:tls.value,
+          caPem:tls.value==='custom'?pem.value.trim():'',confirmInsecure:risk.checked});
+        secret.value='';PL.settings=result;PL.info=null;PL.vmid=null;PL.image=null;PL.steps=[];PL.final=null;PL.result=null;
+        closeModal();await pveInventory();
+      }});
+  }
   function pveCapture(){return plCall(async()=>{
     const r=await api.post('pve-lab/experiment',{action:'capture',vmid:PL.vmid});
     PL.result=r;
@@ -272,12 +315,21 @@
       badge('Реальный режим · без симуляции','good')
     ]));
     root.appendChild(el('div',{class:'os-warning',text:'Только выделенные тестовые ВМ из разрешённого списка. Запуск и ISO настраиваются в Proxmox; здесь мы проверяем соединение, контрольные экраны и воспроизведение клавиш.'}));
+    if(!PL.loaded){PL.loaded=true;queueMicrotask(pveLoad);}
     if(PL.error)root.appendChild(el('div',{class:'pl-error',role:'alert',text:PL.error}));
     root.appendChild(box('1. Подключение Proxmox',[
-      el('p',{class:'sub',text:PL.info?'Открыто защищённое соединение с Proxmox '+PL.info.version+'. Движок: '+(PL.info.engine?'isotovideo найден':'isotovideo не установлен'):'Настройте локальный конфигурационный файл и RL_PVE_OPERATOR. Пароли не вводятся в браузере.'}),
-      B(PL.busy?'Выполняется…':PL.info?'Обновить список':'Проверить подключение',pveInventory,'btn primary',PL.busy)
+      el('p',{class:'sub',text:PL.settings?.configured?'Личное подключение настроено: '+PL.settings.url+' · VMID '+PL.settings.vmids.join(', '):'Добавьте Proxmox, API-токен и разрешённые тестовые ВМ прямо в интерфейсе.'}),
+      PL.settings?.tlsMode==='insecure'?el('p',{class:'pl-error',text:'Внимание: для этого подключения проверка TLS отключена.'}):null,
+      PL.info?el('p',{class:'sub',text:(PL.info.tlsVerified?'Открыто проверенное TLS-соединение':'Сертификат не проверялся')+' · Proxmox '+PL.info.version+' · '+(PL.info.engine?'isotovideo готов':'isotovideo не готов')}):null,
+      el('div',{class:'wb-actions'},[
+        B(PL.settings?.configured?'Изменить подключение':'Настроить подключение',pveConfigModal,'btn',PL.busy||!PL.settings),
+        B(PL.busy?'Выполняется…':PL.info?'Обновить список':'Проверить подключение',pveInventory,'btn primary',PL.busy||!PL.settings?.configured),
+        !PL.settings&&!PL.busy?B('Повторить загрузку настроек',pveLoad,'btn'):null
+      ]),
+      PL.info?.diagnostic?el('p',{class:'pl-error',role:'alert',text:PL.info.diagnostic}):null,
+      PL.info&&!PL.info.engine?el('p',{class:'sub',text:(PL.info.engineDiagnostic||'Проверьте os-autoinst, python3-websocket и python3-pil.')+' Проверка API работает независимо от движка.'}):null
     ]));
-    if(!PL.info)return;
+    if(!PL.info||!PL.info.vms.length)return;
     const chosen=PL.info.vms.find(v=>v.vmid===PL.vmid);
     const sel=el('select',{onchange:e=>{PL.vmid=+e.target.value;PL.image=null;PL.result=null;plRender()}},PL.info.vms.map(v=>el('option',{value:v.vmid,text:v.vmid+' · '+(v.name||'ВМ')+' · '+v.node+' · '+v.status})));
     sel.value=String(PL.vmid??'');sel.disabled=PL.busy;
@@ -302,7 +354,7 @@
         el('p',{class:'sub',text:'Для каждого шага: os-autoinst ждёт совпадения экрана, только потом отправляет клавишу. До четырёх шагов. Список хранится только до перезагрузки страницы.'}),
         ...PL.steps.map((st,i)=>el('div',{class:'pl-step'},[plImage(st.image,'Шаг '+(i+1)),el('div',{},[el('b',{text:(i+1)+'. Ждать экран → '+pveKeys[st.key]}),B('Удалить',()=>{PL.steps.splice(i,1);plRender()},'btn sm',PL.busy)])])),
         el('p',{class:'sub',text:'Конечное состояние:'}),plImage(PL.final,'Конечный экран'),
-        el('div',{class:'wb-actions'},[B('Проверить на выбранной ВМ',pveReplay,'btn primary',PL.busy||!chosen||chosen.status!=='running'||!PL.steps.length||!PL.final),B('Очистить',()=>{PL.steps=[];PL.final=null;PL.image=null;PL.result=null;plRender()},'btn',PL.busy)])
+        el('div',{class:'wb-actions'},[B('Проверить на выбранной ВМ',pveReplay,'btn primary',PL.busy||!PL.info.engine||!chosen||chosen.status!=='running'||!PL.steps.length||!PL.final),B('Очистить',()=>{PL.steps=[];PL.final=null;PL.image=null;PL.result=null;plRender()},'btn',PL.busy)])
       ])
     ]));
     if(PL.result)root.appendChild(box('5. Результат os-autoinst',[

@@ -3,7 +3,7 @@
 //! вызывающий код не знает, что внутри SQLite.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -60,11 +60,15 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
     pub bus: broadcast::Sender<BusEvent>,
     demo_tokens: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+    pve_dir: PathBuf,
 }
 
 impl Store {
     pub fn open(file: impl AsRef<Path>) -> Self {
         let file = file.as_ref();
+        let mut pve_dir = file.as_os_str().to_os_string();
+        pve_dir.push(".pve-lab");
+        let pve_dir = PathBuf::from(pve_dir);
         if let Some(parent) = file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -82,8 +86,10 @@ impl Store {
         )
         .expect("схема SQLite");
         let (bus, _) = broadcast::channel(512);
-        Self { conn: Arc::new(Mutex::new(conn)), bus, demo_tokens: Arc::new(Mutex::new(HashMap::new())) }
+        Self { conn: Arc::new(Mutex::new(conn)), bus, demo_tokens: Arc::new(Mutex::new(HashMap::new())), pve_dir }
     }
+
+    pub(crate) fn pve_dir(&self) -> &Path { &self.pve_dir }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
         let c = self.conn.lock().unwrap();

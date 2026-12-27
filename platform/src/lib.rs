@@ -48,6 +48,7 @@ pub fn build_router(st: AppState) -> Router {
     Router::new()
         .route("/healthz", get(api::healthz))
         .route("/api/bootstrap", get(api::bootstrap))
+        .route("/api/pve-lab/config", get(pvelab::settings).post(pvelab::save_settings).layer(axum::extract::DefaultBodyLimit::max(128 * 1024)))
         .route("/api/pve-lab/inventory", get(pvelab::inventory))
         .route("/api/pve-lab/experiment", post(pvelab::experiment).layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)))
         .route("/api/auth/login", post(api::login))
